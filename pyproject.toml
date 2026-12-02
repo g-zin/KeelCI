@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "keelci"
+version = "0.1.0"
+description = "Drift detection, anytime-valid early stopping, 3-way MCP contract locking, causal attribution, and overfit-proof control pruning for Harbor AI agent evaluations."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+authors = [{ name = "KeelCI Maintainers" }]
+keywords = ["ai-agents", "evaluation", "harbor", "drift-detection", "mcp", "harness-engineering"]
+dependencies = [
+    "pydantic>=2.9.0",
+    "pyyaml>=6.0.2",
+    "typer>=0.12.5",
+    "rich>=13.9.0",
+    "duckdb>=1.1.0",
+]
+
+[project.optional-dependencies]
+harbor = [
+    "harbor>=0.1.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "hypothesis>=6.115.0",
+    "mypy>=1.11.0",
+    "ruff>=0.7.0",
+    "types-PyYAML>=6.0.12.20240917",
+]
+
+[project.scripts]
+keelci = "keelci.cli.main:app"
+
+[project.entry-points."harbor.plugins"]
+keelci = "keelci.harbor.plugin:KeelCIPlugin"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/keelci"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF", "N"]
+ignore = ["B008"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+packages = ["keelci"]
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

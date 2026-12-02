@@ -1,0 +1,51 @@
+name: KeelCI CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-and-tests:
+    name: Lint, Typecheck & Test (Python 3.12)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Sync dependencies (core + dev, offline zero-Harbor)
+        run: uv sync --locked --extra dev
+
+      - name: Ruff lint
+        run: uv run ruff check src tests
+
+      - name: Mypy strict typecheck
+        run: uv run mypy src
+
+      - name: Run pytest suite
+        run: uv run pytest -v
+
+      - name: CLI entrypoint smoke check
+        run: |
+          uv run keelci --help > /dev/null
+          uv run keelci version

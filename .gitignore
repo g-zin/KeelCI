@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+
+# Secrets & local environment
+.env
+.env.*
+*.pem
+*.key
+
+# Local design notes
+docs/
+
+# KeelCI local runtime artifacts
+.keelci/
+jobs/
+*.duckdb
+*.duckdb.wal
+*.parquet
+*.zst
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
