@@ -1,19 +1,26 @@
 ```text
-##  ##   ######   ######   ##        #####   ######
-## ##    ##       ##       ##       ##         ##
-####     #####    #####    ##       ##         ##
-## ##    ##       ##       ##       ##         ##
-##  ##   ######   ######   ######    #####   ######
+                    ##  ##   ######   ######   ##        #####   ######
+                    ## ##    ##       ##       ##       ##         ##
+                    ####     #####    #####    ##       ##         ##
+                    ## ##    ##       ##       ##       ##         ##
+                    ##  ##   ######   ######   ######    #####   ######
 ```
 
-[![Version: 0.2.0](https://img.shields.io/badge/version-0.2.0-0D9488)](https://github.com/g-zin/KeelCI/releases/tag/v0.2.0)
-[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2EA44F)](./LICENSE)
-[![CI](https://github.com/g-zin/KeelCI/actions/workflows/ci.yml/badge.svg)](https://github.com/g-zin/KeelCI/actions/workflows/ci.yml)
-[![Typing: mypy strict](https://img.shields.io/badge/typing-mypy%20strict-2563EB)](./pyproject.toml)
-[![Tests: 1,197 Passing](https://img.shields.io/badge/tests-1%2C197%20passing-2EA44F)](./docs/BENCHMARK_REPORT.md)
+<p align="center">
+  <a href="https://github.com/g-zin/KeelCI/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/version-0.2.0-0D9488" alt="Version: 0.2.0" /></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white" alt="Python 3.12+" /></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-2EA44F" alt="License: Apache-2.0" /></a>
+  <a href="https://github.com/g-zin/KeelCI/actions/workflows/ci.yml"><img src="https://github.com/g-zin/KeelCI/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="./pyproject.toml"><img src="https://img.shields.io/badge/typing-mypy%20strict-2563EB" alt="Typing: mypy strict" /></a>
+  <a href="./docs/BENCHMARK_REPORT.md"><img src="https://img.shields.io/badge/tests-1%2C197%20passing-2EA44F" alt="Tests: 1,197 Passing" /></a>
+</p>
 
-[Examples](./examples/) · [CLI Reference](./docs/CLI.md) · [Math](./docs/MATH.md) · [Benchmarks](./docs/BENCHMARK_REPORT.md)
+<p align="center">
+  <a href="./examples/">Examples</a> ·
+  <a href="./docs/CLI.md">CLI Reference</a> ·
+  <a href="./docs/MATH.md">Math</a> ·
+  <a href="./docs/BENCHMARK_REPORT.md">Benchmarks</a>
+</p>
 
 KeelCI is a deterministic CI gate and visual evaluation console for [Harbor](https://harborframework.com/) AI agent benchmarks. On every model upgrade, prompt revision, or MCP tool update, KeelCI compares a candidate agent against a locked baseline and answers three questions:
 
