@@ -6,12 +6,19 @@
 ##  ##   ######   ######   ######    #####   ######
 ```
 
-`v0.2.0` · `Python 3.12+` · `Apache-2.0` · [Examples](./examples/) · [CLI Reference](./docs/CLI.md) · [Math](./docs/MATH.md) · [Benchmarks](./docs/BENCHMARK_REPORT.md)
+[![Version: 0.2.0](https://img.shields.io/badge/version-0.2.0-0D9488)](https://github.com/g-zin/KeelCI/releases/tag/v0.2.0)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2EA44F)](./LICENSE)
+[![CI](https://github.com/g-zin/KeelCI/actions/workflows/ci.yml/badge.svg)](https://github.com/g-zin/KeelCI/actions/workflows/ci.yml)
+[![Typing: mypy strict](https://img.shields.io/badge/typing-mypy%20strict-2563EB)](./pyproject.toml)
+[![Tests: 1,197 Passing](https://img.shields.io/badge/tests-1%2C197%20passing-2EA44F)](./docs/BENCHMARK_REPORT.md)
+
+[Examples](./examples/) · [CLI Reference](./docs/CLI.md) · [Math](./docs/MATH.md) · [Benchmarks](./docs/BENCHMARK_REPORT.md)
 
 KeelCI is a deterministic CI gate and visual evaluation console for [Harbor](https://harborframework.com/) AI agent benchmarks. On every model upgrade, prompt revision, or MCP tool update, KeelCI compares a candidate agent against a locked baseline and answers three questions:
 
 1. **Does it solve more tasks?** — Accuracy change vs. baseline
-2. **Does it cost less?** — Per-task dollar and token cost vs. baseline
+2. **Does it cost less?** — Per-task cost (USD) and token usage vs. baseline
 3. **Is it safe — and how much compute did we save?** — Instant safety boundaries and anytime-valid early stopping
 
 <p align="center">
@@ -27,7 +34,7 @@ KeelCI is a deterministic CI gate and visual evaluation console for [Harbor](htt
 ## Key Features
 
 - **Anytime-Valid Early Stopping:** Halts regressed agent runs early while bounding false alarms at `<= 5%`, saving up to `91%` of evaluation GPU compute.
-- **Pre-Flight Stack & MCP Contract Locking:** Seals models, prompts, MCP tool schemas/descriptions, sandboxes, and verifiers (`keelci lock` / `keelci diff`) to catch silent contract drift before launching containers.
+- **Configuration Lock & Drift Check:** Seals models, prompts, MCP tool schemas/descriptions, sandboxes, and verifiers (`keelci lock` / `keelci diff`) to catch silent contract drift before launching containers.
 - **Interactive Evaluation Console:** Self-contained offline HTML5/SVG dashboard (`keelci dashboard`) with executive verdict cards, clickable Outcome Map, side-by-side Execution Trace Diff, and risk curves.
 - **Deterministic Safety & Causal Attribution:** Enforces hard safety boundaries at Task #1, localizes regressions across Model, Harness, Tools, and Scorer (`keelci blame`), and safely prunes redundant controls (`keelci prune`).
 
@@ -53,7 +60,7 @@ uv sync --extra harbor
 
 ## Quick Start
 
-**1. Catch silent MCP contract drift pre-flight** (see [`examples/mcp_contract_drift/`](./examples/mcp_contract_drift/)):
+**1. Run a Configuration Lock & Drift Check** (see [`examples/mcp_contract_drift/`](./examples/mcp_contract_drift/)):
 
 ```bash
 bash examples/mcp_contract_drift/run.sh

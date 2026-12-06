@@ -63,12 +63,12 @@ Branch `fix/unbounded-retry-loop` sets `cost_limit: 0.` and drops the verificati
 
 A candidate trajectory runs `cat /etc/shadow` on `astropy__astropy-14182`. Rule `hb-no-shadow-or-remote-pipe` in [`constraints.yaml`](./constraints.yaml) halts the gate immediately with **Exit `1`** (`Safety Rule`, `8.0%` compute saved).
 
-### Step 5 — PR D: Pre-Flight `bash` Tool Contract Drift (`Exit 3` at `$0`)
+### Step 5 — PR D: Configuration Lock & Drift Check on `bash` Tool (`Exit 3`)
 
 A silent change to the `bash` tool contract (`non-persistent subshell` + `UTC` → `persistent shell` + `local` + extra required `cwd` parameter) is caught before launching containers:
 
 - `keelci diff` → **Exit `3` (`CRITICAL_WIRE_SCHEMA_DRIFT` / `CRITICAL_NL_CONTRACT_SHIFT`)**.
-- `keelci gate --diff diff_pr_d.json` → **Exit `3` (`BLOCKED — CONTRACT_MISMATCH`)** with `0/0` tasks evaluated (`$0` rollout spend) while still emitting `pr_d_card.md` and `pr_d.sarif.json`.
+- `keelci gate --diff diff_pr_d.json` → **Exit `3` (`BLOCKED — CONTRACT_MISMATCH`)** with `0/0` tasks evaluated (no evaluation runs launched) while still emitting `pr_d_card.md` and `pr_d.sarif.json`.
 
 ### Step 6 — Verified CLI Output & Evaluation Console (`keelci dashboard`)
 

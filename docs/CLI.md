@@ -10,7 +10,7 @@ Complete reference for all 10 KeelCI commands, exit codes, and CI workflows.
 
 | Change Type | `git diff` | **KeelCI** |
 |---|---|---|
-| Silent MCP tool wording change (`UTC` → `local`) | Appears as a minor documentation edit | **Blocked pre-flight** (`keelci diff`, Exit `3`) before launching containers |
+| Silent MCP tool wording change (`UTC` → `local`) | Appears as a minor documentation edit | **Blocked by drift check** (`keelci diff`, Exit `3`) before launching containers |
 | Model upgrade or prompt regression | Passes unit tests; runs full 320-task suite | **Halts early in ~15–30 tasks**, saves **90%+ GPU compute**, isolates tool-call diff |
 | Unsafe action (e.g., reading `/etc/shadow`) | Not detected | **Halted immediately at Task #1** via deterministic safety boundaries |
 | Accurate output with 6× redundant tool calls | Missed by accuracy-only benchmarks | **Blocked on Cost Spike** before exhausting compute budget |
@@ -42,7 +42,7 @@ Complete reference for all 10 KeelCI commands, exit codes, and CI workflows.
 | `0` | `OK` | Clean pass — safe to merge (`no drift`). |
 | `1` | `DRIFT_DETECTED` | Regression or hard safety rule violation blocked the candidate run. |
 | `2` | `USAGE_CONFIG` | Invalid CLI/config input, tampered lockfile, or underpowered sample-size floor. |
-| `3` | `CONTRACT_MISMATCH` | Blocking MCP tool contract shift or verifier/scorer drift detected pre-flight. |
+| `3` | `CONTRACT_MISMATCH` | Blocking MCP tool contract shift or verifier/scorer drift detected by `keelci diff`. |
 | `4` | `INCONCLUSIVE` | Insufficient overlapping task pairs or budget cap reached without crossing boundary. |
 | `5` | `INFRA_ERROR` | Harbor/Docker/OOM infrastructure or baseline I/O failure outside agent behavior. |
 | `6` | `OVERFIT_OR_STALE` | Holdout audit budget exhausted (`K_max = 5`) or overfitting gap detected during pruning. |
@@ -51,7 +51,7 @@ Complete reference for all 10 KeelCI commands, exit codes, and CI workflows.
 
 ## Common Workflows
 
-### Lock & Diff Pre-Flight
+### Configuration Lock & Drift Check
 ```bash
 uv run keelci lock --model ollama/qwen3-coder:30b --harness qwen-coder \
   --tools-json examples/mcp_contract_drift/tools_base.json \
