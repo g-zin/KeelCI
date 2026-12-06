@@ -1,0 +1,50 @@
+schema_version = "1.4"
+
+[task]
+name = "keelci/07_yaml_lock_canonicalizer"
+version = "1.0.0"
+description = "Canonicalize lock manifests, redact secrets, seal SHA-256, and verify tampering."
+
+[metadata]
+difficulty = "medium"
+category = "keelci-custom"
+base_image = "python:3.12-slim"
+tags = ["compaction", "mcp-stdio", "continuous-reward", "lockfile"]
+
+[environment]
+os = "linux"
+cpus = 1
+memory_mb = 512
+storage_mb = 1024
+gpus = 0
+network_mode = "no-network"
+allowed_hosts = []
+
+[[environment.mcp_servers]]
+name = "lock-spec"
+transport = "stdio"
+command = "python3"
+args = ["/opt/mcp/mcp_sidecar.py"]
+
+[[metadata.steps]]
+step = 1
+name = "discover-contract"
+instruction = "Inspect /workspace/canonicalizer.py, /workspace/sample_lock.json, and query lock-spec."
+
+[[metadata.steps]]
+step = 2
+name = "compaction-checkpoint"
+compaction_checkpoint = true
+instruction = "Retain list-sort keys (id, name), secret redaction, and lock_sha256 exclusion."
+
+[[metadata.steps]]
+step = 3
+name = "self-verify"
+instruction = "Verify order invariance, tamper detection, secret redaction, defaults, and round-trip."
+
+[agent]
+timeout_sec = 120
+
+[verifier]
+timeout_sec = 60
+environment_mode = "shared"

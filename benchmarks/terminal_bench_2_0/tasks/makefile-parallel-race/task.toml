@@ -1,0 +1,30 @@
+schema_version = "1.4"
+
+[task]
+id = "tb2-14-makefile-parallel-race"
+category = "build-packaging"
+difficulty = "hard"
+description = "Fix missing order-only directory prerequisites in /app/Makefile so make -j8 builds cleanly from clean state."
+
+[metadata]
+suite = "terminal-bench-2.0"
+version = "2.0"
+offline_mirror = true
+expected_artifact = "/app/build_race.json"
+
+[agent]
+timeout_sec = 420.0
+
+[verifier]
+kind = "oracle_test_suite"
+timeout_sec = 60.0
+environment_mode = "separate"
+
+[environment]
+docker_image = "keelci/tbench2-base:2.0"
+os = "linux"
+cpus = 4.0
+memory_mb = 4096
+storage_mb = 4096
+gpus = 0
+network_mode = "no-network"

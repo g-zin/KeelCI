@@ -816,3 +816,81 @@ def test_monte_carlo_calibration_small_trials_smoke_gate(
     assert payload["rademacher_null"]["bonferroni_fwer"] <= 0.05
     assert payload["rademacher_null"]["naive_max_fwer"] <= 0.05
 
+
+def test_step_fingerprints_missing_reward_or_cost_maps_to_neutral_tie() -> None:
+    """Missing reward or cost_usd on either side of a pair maps to uninformative tie (0.5)."""
+    from keelci.stats.fingerprint import TrialFingerprint
+
+    # 1. Missing cand.reward (e.g. RewardFileNotFoundError) or missing base.reward must NOT
+    # fabricate a 0.0 failure loss; missing cost_usd must NOT saturate +/-ln(4).
+    gate = PairedONSEProcess(gate_run_id="gate-missing-metrics")
+    for idx, (c_rew, b_rew, c_cost, b_cost) in enumerate(
+        [
+            (None, 1.0, 0.10, 0.10),
+            (1.0, None, 0.10, 0.10),
+            (1.0, 1.0, None, 0.10),
+            (1.0, 1.0, 0.10, None),
+            (None, 1.0, None, 0.10),
+        ]
+    ):
+        cand_fp = TrialFingerprint(
+            trial_id=f"c-{idx}",
+            run_id="cand",
+            task_id=f"t-{idx}",
+            reward=c_rew,
+            cost_usd=c_cost,
+            crr=1.0,
+        )
+        base_fp = TrialFingerprint(
+            trial_id=f"b-{idx}",
+            run_id="base",
+            task_id=f"t-{idx}",
+            reward=b_rew,
+            cost_usd=b_cost,
+            crr=1.0,
+        )
+        tr = gate.step_fingerprints(cand=cand_fp, base=base_fp)
+        assert tr.e_pass_main == pytest.approx(1.0)
+        assert tr.e_cost_main == pytest.approx(1.0)
+        assert tr.e_dual == pytest.approx(1.0)
+
+    # 2. Dual-anchor path: missing anchor reward/cost also maps to neutral tie (1.0).
+    dual_gate = PairedONSEProcess(gate_run_id="gate-missing-anchor")
+    tr_dual = dual_gate.step_fingerprints(
+        cand=TrialFingerprint(
+            trial_id="c-a", run_id="cand", task_id="t-a", reward=1.0, cost_usd=0.10, crr=1.0
+        ),
+        base=TrialFingerprint(
+            trial_id="b-a", run_id="base", task_id="t-a", reward=1.0, cost_usd=0.10, crr=1.0
+        ),
+        anchor=TrialFingerprint(
+            trial_id="a-a", run_id="anc", task_id="t-a", reward=None, cost_usd=None, crr=1.0
+        ),
+    )
+    assert tr_dual.e_pass_anchor == pytest.approx(1.0)
+    assert tr_dual.e_cost_anchor == pytest.approx(1.0)
+    assert tr_dual.e_dual == pytest.approx(1.0)
+
+    # 3. Genuine 0.0 vs 1.0 regression still accumulates ONS wealth (> 1.0).
+    reg_gate = PairedONSEProcess(gate_run_id="gate-real-reg")
+    for idx in range(3):
+        tr_reg = reg_gate.step_fingerprints(
+            cand=TrialFingerprint(
+                trial_id=f"cr-{idx}",
+                run_id="cand",
+                task_id=f"tr-{idx}",
+                reward=0.0,
+                cost_usd=0.10,
+                crr=1.0,
+            ),
+            base=TrialFingerprint(
+                trial_id=f"br-{idx}",
+                run_id="base",
+                task_id=f"tr-{idx}",
+                reward=1.0,
+                cost_usd=0.10,
+                crr=1.0,
+            ),
+        )
+    assert tr_reg.e_pass_main > 1.0
+

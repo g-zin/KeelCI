@@ -24,16 +24,19 @@ import heapq
 import importlib
 import inspect
 import json
+import logging
 import math
 import random
 import shutil
 import tempfile
+import tomllib
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from keelci.core.atif import (
     ATIFTrajectory,
@@ -68,6 +71,20 @@ from keelci.stats.fingerprint import (
 
 # Harbor 0.26.0 adds fields to TrialResult/TrialAgentResult/ExceptionInfo that
 # KeelCI's StrictModel (extra="forbid") in core/atif.py does not declare.
+logger = logging.getLogger(__name__)
+
+
+def _fmt_signed_usd(value: float | None) -> str:
+    """Format a signed USD delta cleanly as ``+$0.0125``, ``-$0.0038``, or ``$0.0000``."""
+    if value is None or not math.isfinite(value):
+        return "n/a"
+    formatted = f"{abs(value):.4f}"
+    if formatted == "0.0000":
+        return "$0.0000"
+    if value < 0.0:
+        return f"-${formatted}"
+    return f"+${formatted}"
+
 _HARBOR_026_RESULT_TOP_KEYS: frozenset[str] = frozenset(
     {
         "schema_version",
@@ -79,6 +96,12 @@ _HARBOR_026_RESULT_TOP_KEYS: frozenset[str] = frozenset(
 )
 _HARBOR_026_AGENT_RESULT_KEYS: frozenset[str] = frozenset({"model_usage"})
 _HARBOR_026_EXCEPTION_INFO_KEYS: frozenset[str] = frozenset({"policy", "policy_override"})
+_HARBOR_026_PRIMARY_REWARD_KEYS: frozenset[str] = frozenset(
+    {"reward", "score", "pass", "passed", "pass_fraction"}
+)
+_HARBOR_026_COMPAT_ATIF_VERSIONS: frozenset[str] = frozenset(
+    {"ATIF-v1.6", "ATIF-v1.7"}
+)
 
 # Harbor 0.26.0 infrastructure / GPU / Docker exception types mapped to INFRA_ERROR (5).
 _INFRA_EXCEPTION_TYPES: frozenset[str] = frozenset(
@@ -254,15 +277,98 @@ def is_infra_exception(
     return any(marker in exc_msg for marker in _INFRA_MESSAGE_MARKERS)
 
 
-def normalize_harbor_result_payload(raw: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+def _is_finite_auxiliary_count(value: Any) -> bool:
+    """Return True if ``value`` is a finite non-bool count metric strictly above ``1.0``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        num = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(num) and num > 1.0
+
+
+def _parse_iso_timestamp(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp string (supporting trailing ``Z``) into aware UTC datetime."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _compute_wall_clock_cost_usd(
+    raw: Mapping[str, Any],
+    gpu_hourly_rate_usd: float,
+) -> float | None:
+    """Estimate local GPU rental USD cost from Harbor's wall-clock execution timestamps."""
+    if not math.isfinite(gpu_hourly_rate_usd) or gpu_hourly_rate_usd <= 0.0:
+        return None
+    agent_exec = raw.get("agent_execution")
+    start_dt: datetime | None = None
+    end_dt: datetime | None = None
+    if isinstance(agent_exec, Mapping):
+        start_dt = _parse_iso_timestamp(agent_exec.get("started_at"))
+        end_dt = _parse_iso_timestamp(agent_exec.get("finished_at"))
+    # On AgentTimeoutError, agent_execution.started_at is often set while finished_at
+    # is omitted; preserve agent_execution.started_at so Docker setup time is excluded.
+    if start_dt is not None and end_dt is None:
+        verifier_timing = raw.get("verifier")
+        if isinstance(verifier_timing, Mapping):
+            ver_start = _parse_iso_timestamp(verifier_timing.get("started_at"))
+            if ver_start is not None and ver_start > start_dt:
+                end_dt = ver_start
+        if end_dt is None:
+            end_dt = _parse_iso_timestamp(raw.get("finished_at"))
+    if start_dt is None or end_dt is None:
+        start_dt = _parse_iso_timestamp(raw.get("started_at"))
+        end_dt = _parse_iso_timestamp(raw.get("finished_at"))
+    if start_dt is None or end_dt is None:
+        return None
+    elapsed_sec = (end_dt - start_dt).total_seconds()
+    if not math.isfinite(elapsed_sec) or elapsed_sec <= 0.0:
+        return None
+    return round((elapsed_sec / 3600.0) * gpu_hourly_rate_usd, 6)
+
+
+def _needs_wall_clock_cost_override(raw_cost: Any) -> bool:
+    """Return True when ``cost_usd`` is absent or zero (e.g. local Ollama 0.0)."""
+    if raw_cost is None:
+        return True
+    if isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, float)):
+        return False
+    try:
+        val = float(raw_cost)
+    except OverflowError:
+        return False
+    return math.isfinite(val) and val == 0.0
+
+
+def normalize_harbor_result_payload(
+    raw: Mapping[str, Any],
+    *,
+    gpu_hourly_rate_usd: float | None = None,
+) -> tuple[dict[str, Any], bool]:
     """Strip known Harbor 0.26.0 extra fields from a ``result.json`` mapping.
 
     Only the specific Harbor 0.26.0 fields omitted from KeelCI's strict
     ``TrialResult`` schema (``schema_version``, ``task_checksum``,
     ``verifier_environment_mode``, ``step_results``, ``reward_valid``,
-    ``agent_result.model_usage``, ``exception_info.policy``, and
-    ``exception_info.policy_override``) are removed in the returned copy so
-    any genuinely unknown or corrupt keys still fail ``ATIFValidationError``.
+    ``agent_result.model_usage``, ``exception_info.policy``,
+    ``exception_info.policy_override``, plus auxiliary count metrics like
+    ``passed_checks``/``total_checks`` copied from ``verifier/reward.json``
+    into ``verifier_result.rewards`` alongside a primary reward key) are
+    removed in the returned copy so any genuinely unknown, non-finite, or
+    out-of-range primary reward keys still fail ``ATIFValidationError``.
+
+    When ``gpu_hourly_rate_usd`` is positive and ``agent_result.cost_usd`` is
+    missing/``None`` (local Ollama/vLLM inference), populates ``cost_usd`` in
+    the returned copy from real Harbor wall-clock execution timestamps without
+    mutating on-disk artifacts.
     """
     normalized: dict[str, Any] = dict(raw)
     changed = False
@@ -279,16 +385,65 @@ def normalize_harbor_result_payload(raw: Mapping[str, Any]) -> tuple[dict[str, A
             if key in agent_copy:
                 agent_copy.pop(key)
                 changed = True
+        if (
+            gpu_hourly_rate_usd is not None
+            and gpu_hourly_rate_usd > 0.0
+            and _needs_wall_clock_cost_override(agent_copy.get("cost_usd"))
+        ):
+            wall_cost = _compute_wall_clock_cost_usd(raw, gpu_hourly_rate_usd)
+            if wall_cost is not None:
+                agent_copy["cost_usd"] = wall_cost
+                changed = True
         normalized["agent_result"] = agent_copy
+    elif gpu_hourly_rate_usd is not None and gpu_hourly_rate_usd > 0.0:
+        wall_cost = _compute_wall_clock_cost_usd(raw, gpu_hourly_rate_usd)
+        if wall_cost is not None:
+            normalized["agent_result"] = {"cost_usd": wall_cost}
+            changed = True
 
     exception_info = normalized.get("exception_info")
+    exc_type_str: str | None = None
     if isinstance(exception_info, Mapping):
         exc_copy = dict(exception_info)
+        raw_et = exc_copy.get("exception_type")
+        if isinstance(raw_et, str) and raw_et.strip():
+            exc_type_str = raw_et.strip()
         for key in _HARBOR_026_EXCEPTION_INFO_KEYS:
             if key in exc_copy:
                 exc_copy.pop(key)
                 changed = True
         normalized["exception_info"] = exc_copy
+
+    verifier_result = normalized.get("verifier_result")
+    if isinstance(verifier_result, Mapping):
+        rewards = verifier_result.get("rewards")
+        if isinstance(rewards, Mapping) and any(
+            key in rewards for key in _HARBOR_026_PRIMARY_REWARD_KEYS
+        ):
+            cleaned_rewards: dict[str, Any] = {}
+            rewards_changed = False
+            for rkey, rval in rewards.items():
+                if rkey not in _HARBOR_026_PRIMARY_REWARD_KEYS and _is_finite_auxiliary_count(
+                    rval
+                ):
+                    rewards_changed = True
+                    continue
+                cleaned_rewards[rkey] = rval
+            if rewards_changed:
+                verifier_copy = dict(verifier_result)
+                verifier_copy["rewards"] = cleaned_rewards
+                normalized["verifier_result"] = verifier_copy
+                changed = True
+        elif exc_type_str == "AgentTimeoutError" and (
+            rewards is None or (isinstance(rewards, Mapping) and not rewards)
+        ):
+            verifier_copy = dict(verifier_result)
+            verifier_copy["rewards"] = {"reward": 0.0}
+            normalized["verifier_result"] = verifier_copy
+            changed = True
+    elif verifier_result is None and exc_type_str == "AgentTimeoutError":
+        normalized["verifier_result"] = {"rewards": {"reward": 0.0}}
+        changed = True
 
     return normalized, changed
 
@@ -315,6 +470,38 @@ def _extract_exception_details_from_result_obj(result_obj: Any) -> tuple[str | N
     return exc_type, exc_msg
 
 
+def _read_task_package_name(raw_path: Any) -> str | None:
+    """Read canonical ``[task].name`` from a local Harbor task directory's ``task.toml``."""
+    if not isinstance(raw_path, (str, Path)):
+        return None
+    toml_path = Path(raw_path) / "task.toml"
+    if not toml_path.is_file():
+        return None
+    try:
+        parsed = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+    task_tbl = parsed.get("task")
+    if isinstance(task_tbl, Mapping):
+        pkg_name = task_tbl.get("name")
+        if isinstance(pkg_name, str) and pkg_name.strip():
+            return pkg_name.strip()
+    return None
+
+
+def _match_known_task_id(raw_id: str, known_ids: Mapping[str, Any]) -> str | None:
+    """Resolve ``raw_id`` against ``known_ids`` via exact match or unique org/slug match."""
+    if raw_id in known_ids:
+        return raw_id
+    if "/" not in raw_id:
+        matches = [k for k in known_ids if k.rsplit("/", 1)[-1] == raw_id]
+        return matches[0] if len(matches) == 1 else None
+    slug = raw_id.rsplit("/", 1)[-1]
+    if slug in known_ids:
+        return slug
+    return None
+
+
 def _extract_task_id_from_config(item: Any) -> str | None:
     """Resolve task ID string from a Harbor ``TrialConfig``, mock config, or string."""
     if isinstance(item, str):
@@ -335,6 +522,12 @@ def _extract_task_id_from_config(item: Any) -> str | None:
     if task_obj is not None:
         if isinstance(task_obj, str) and task_obj.strip():
             return task_obj.strip()
+        # Harbor 0.26.0 writes `[task].name` (e.g. `org/slug`) into result.json while
+        # LocalTaskId.get_name() returns only the directory basename (`slug`). Prefer
+        # the canonical package name from local `task.toml` when present.
+        pkg_name = _read_task_package_name(getattr(task_obj, "path", None))
+        if pkg_name is not None:
+            return pkg_name
         get_task_id = getattr(task_obj, "get_task_id", None)
         if callable(get_task_id):
             tid_obj = get_task_id()
@@ -363,12 +556,80 @@ def _resolve_trial_trajectory_path(trial_dir: Path) -> Path | None:
     return flat_candidate if flat_candidate.is_file() else None
 
 
+def normalize_harbor_trajectory_payload(
+    raw_payload: Mapping[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Upgrade Harbor 0.26.0 compatible ATIF-v1.6/v1.7 payloads to ATIF-v1.8.
+
+    Harbor 0.26.0 ships multiple built-in agents (for example ``qwen-coder`` and
+    ``mini-swe-agent``) whose trajectory exporters emit ``ATIF-v1.6`` or
+    ``ATIF-v1.7`` while remaining structurally compatible with KeelCI's strict
+    ``ATIF-v1.8`` schema. Unknown or legacy versions (such as ``ATIF-v1.0``) are
+    left untouched so strict core validation rejects them loudly.
+    """
+    normalized: dict[str, Any] = dict(raw_payload)
+    changed = False
+
+    version = normalized.get("schema_version")
+    if isinstance(version, str) and version in _HARBOR_026_COMPAT_ATIF_VERSIONS:
+        normalized["schema_version"] = "ATIF-v1.8"
+        changed = True
+
+    subagents = normalized.get("subagent_trajectories")
+    if isinstance(subagents, list):
+        new_subagents: list[Any] = []
+        sub_changed = False
+        for item in subagents:
+            if isinstance(item, Mapping):
+                norm_item, item_changed = normalize_harbor_trajectory_payload(item)
+                new_subagents.append(norm_item)
+                sub_changed = sub_changed or item_changed
+            else:
+                new_subagents.append(item)
+        if sub_changed:
+            normalized["subagent_trajectories"] = new_subagents
+            changed = True
+
+    return normalized, changed
+
+
+def _try_normalize_trajectory_file(
+    traj_path: Path | None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Read ``trajectory.json`` and normalize compatible ATIF-v1.6/v1.7 versions."""
+    if traj_path is None or not traj_path.is_file():
+        return None, False
+    try:
+        raw_text = traj_path.read_text(encoding="utf-8")
+        raw_obj = json.loads(raw_text, parse_constant=_reject_non_finite_json)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None, False
+    if not isinstance(raw_obj, Mapping):
+        return None, False
+    normalized, changed = normalize_harbor_trajectory_payload(raw_obj)
+    return (normalized, True) if changed else (None, False)
+
+
+def _load_atif_trajectory_compat(traj_path: Path) -> ATIFTrajectory:
+    """Load an ATIF trajectory with Harbor 0.26.0 ATIF-v1.6/v1.7 compatibility."""
+    normalized, changed = _try_normalize_trajectory_file(traj_path)
+    if not changed or normalized is None:
+        return load_atif_trajectory(traj_path)
+    try:
+        return ATIFTrajectory.model_validate(normalized)
+    except ValidationError as exc:
+        raise ATIFValidationError(
+            f"Invalid ATIF-v1.8 trajectory in {traj_path}: {exc}"
+        ) from exc
+
+
 def _stage_trial_dir_for_compat(
     trial_dir: Path,
     staged_dir: Path,
     normalized_result: Mapping[str, Any] | None,
+    normalized_trajectory: Mapping[str, Any] | None = None,
 ) -> None:
-    """Copy trial artifacts into ``staged_dir``, writing ``normalized_result`` if provided."""
+    """Copy trial artifacts into ``staged_dir``, writing normalized compat payloads."""
     staged_dir.mkdir(parents=True, exist_ok=True)
     result_path = trial_dir / "result.json"
     if normalized_result is not None:
@@ -384,10 +645,21 @@ def _stage_trial_dir_for_compat(
         staged_agent = staged_dir / "agent"
         staged_agent.mkdir(parents=True, exist_ok=True)
         agent_traj = agent_dir / "trajectory.json"
-        if agent_traj.is_file():
+        if normalized_trajectory is not None and agent_traj.is_file():
+            (staged_agent / "trajectory.json").write_text(
+                json.dumps(normalized_trajectory, ensure_ascii=False, allow_nan=False),
+                encoding="utf-8",
+            )
+        elif agent_traj.is_file():
             shutil.copy2(agent_traj, staged_agent / "trajectory.json")
     elif (trial_dir / "trajectory.json").is_file():
-        shutil.copy2(trial_dir / "trajectory.json", staged_dir / "trajectory.json")
+        if normalized_trajectory is not None:
+            (staged_dir / "trajectory.json").write_text(
+                json.dumps(normalized_trajectory, ensure_ascii=False, allow_nan=False),
+                encoding="utf-8",
+            )
+        else:
+            shutil.copy2(trial_dir / "trajectory.json", staged_dir / "trajectory.json")
 
     verifier_dir = trial_dir / "verifier"
     if verifier_dir.is_dir():
@@ -400,7 +672,11 @@ def _stage_trial_dir_for_compat(
         shutil.copy2(trial_dir / "reward.json", staged_dir / "reward.json")
 
 
-def _try_normalize_trial_result_file(result_path: Path) -> tuple[dict[str, Any] | None, bool]:
+def _try_normalize_trial_result_file(
+    result_path: Path,
+    *,
+    gpu_hourly_rate_usd: float | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
     """Read ``result.json`` and normalize Harbor 0.26.0 extra fields if valid JSON object."""
     if not result_path.is_file():
         return None, False
@@ -412,7 +688,10 @@ def _try_normalize_trial_result_file(result_path: Path) -> tuple[dict[str, Any] 
         return None, False
     if not isinstance(raw_obj, Mapping):
         return None, False
-    normalized, changed = normalize_harbor_result_payload(raw_obj)
+    normalized, changed = normalize_harbor_result_payload(
+        raw_obj,
+        gpu_hourly_rate_usd=gpu_hourly_rate_usd,
+    )
     return (normalized, True) if changed else (None, False)
 
 
@@ -426,8 +705,9 @@ def _ingest_trial_dir_compat(
     lock_sha256: str,
     anchor_tag: str | None = None,
     metadata: Mapping[str, Any] | None = None,
+    gpu_hourly_rate_usd: float | None = None,
 ) -> StoredTrial | None:
-    """Ingest a trial directory with non-mutating Harbor 0.26.0 ``result.json`` normalization."""
+    """Ingest a trial directory with non-mutating Harbor 0.26.0 compat normalization."""
     result_path = trial_dir / "result.json"
     if not trial_dir.exists() or not trial_dir.is_dir() or not result_path.is_file():
         return store.ingest_trial_dir(
@@ -440,8 +720,14 @@ def _ingest_trial_dir_compat(
             metadata=metadata,
         )
 
-    normalized, changed = _try_normalize_trial_result_file(result_path)
-    if not changed or normalized is None:
+    normalized_result, result_changed = _try_normalize_trial_result_file(
+        result_path,
+        gpu_hourly_rate_usd=gpu_hourly_rate_usd,
+    )
+    normalized_traj, traj_changed = _try_normalize_trajectory_file(
+        _resolve_trial_trajectory_path(trial_dir)
+    )
+    if not result_changed and not traj_changed:
         return store.ingest_trial_dir(
             run_id,
             task_id,
@@ -456,7 +742,12 @@ def _ingest_trial_dir_compat(
     # original Harbor trial artifacts remain completely untouched on disk.
     with tempfile.TemporaryDirectory() as tmp_dir:
         staged_dir = Path(tmp_dir) / trial_dir.name
-        _stage_trial_dir_for_compat(trial_dir, staged_dir, normalized)
+        _stage_trial_dir_for_compat(
+            trial_dir,
+            staged_dir,
+            normalized_result,
+            normalized_traj,
+        )
         result = store.ingest_trial_dir(
             run_id,
             task_id,
@@ -502,8 +793,9 @@ def _ingest_job_dir_compat(
     run_id: str | None = None,
     lock_sha256: str,
     anchor_tag: str | None = None,
+    gpu_hourly_rate_usd: float | None = None,
 ) -> int:
-    """Ingest a Harbor job directory with non-mutating Harbor 0.26.0 ``result.json`` support."""
+    """Ingest a Harbor job directory with non-mutating Harbor 0.26.0 compat support."""
     if not job_dir.exists() or not job_dir.is_dir():
         return store.ingest_job_dir(
             job_dir,
@@ -518,11 +810,19 @@ def _ingest_job_dir_compat(
         if entry.is_dir() and not entry.name.startswith(".") and entry.name != "__pycache__"
     ]
     normalized_by_trial: dict[str, dict[str, Any] | None] = {}
+    normalized_traj_by_trial: dict[str, dict[str, Any] | None] = {}
     any_changed = False
     for trial_dir in trial_dirs:
-        normalized, changed = _try_normalize_trial_result_file(trial_dir / "result.json")
+        normalized, changed = _try_normalize_trial_result_file(
+            trial_dir / "result.json",
+            gpu_hourly_rate_usd=gpu_hourly_rate_usd,
+        )
+        norm_traj, traj_changed = _try_normalize_trajectory_file(
+            _resolve_trial_trajectory_path(trial_dir)
+        )
         normalized_by_trial[trial_dir.name] = normalized if changed else None
-        any_changed = any_changed or changed
+        normalized_traj_by_trial[trial_dir.name] = norm_traj if traj_changed else None
+        any_changed = any_changed or changed or traj_changed
 
     if not any_changed:
         return store.ingest_job_dir(
@@ -532,7 +832,7 @@ def _ingest_job_dir_compat(
             anchor_tag=anchor_tag,
         )
 
-    # Stage a transient mirror of job_dir with normalized result.json files so
+    # Stage a transient mirror of job_dir with normalized compat files so
     # store.ingest_job_dir preserves atomic run creation, metadata, and strict checks
     # without mutating the source Harbor artifacts on disk.
     with tempfile.TemporaryDirectory() as tmp_dir:
@@ -547,6 +847,7 @@ def _ingest_job_dir_compat(
                 trial_dir,
                 staged_job_dir / trial_dir.name,
                 normalized_by_trial.get(trial_dir.name),
+                normalized_traj_by_trial.get(trial_dir.name),
             )
         ingested = store.ingest_job_dir(
             staged_job_dir,
@@ -721,13 +1022,133 @@ class LocalJobController:
         self._cancel_event: asyncio.Event | None = cancel_event
         self._tasks: list[asyncio.Task[Any]] = list(tasks) if tasks is not None else []
         self._on_cancel: Callable[[str, str], Awaitable[None] | None] | None = on_cancel
+        self._cancelled: bool = False
+        self._cancel_reason: str = ""
+        self._wrapped_queues: set[int] = set()
         self.cancel_reasons: dict[str, str] = {}
         self.statuses: dict[str, str] = {}
         self.cancelled_jobs: set[str] = set()
+        if job is not None:
+            self.install_queue_interceptor(job)
 
     def attach_job(self, job: Any) -> None:
         """Bind a local ``Job`` instance after controller construction."""
         self._job = job
+        self.install_queue_interceptor(job)
+
+    @staticmethod
+    def _build_cancelled_trial_result(trial_config: Any, reason: str) -> Any:
+        """Build a clean Harbor 0.26.0 ``TrialResult`` for a KeelCI-skipped trial."""
+        trial_name = str(getattr(trial_config, "trial_name", "cancelled-trial"))
+        task_obj = getattr(trial_config, "task", None)
+        task_name = _extract_task_id_from_config(trial_config) or trial_name
+        get_task_id = getattr(task_obj, "get_task_id", None) if task_obj is not None else None
+        task_id = get_task_id() if callable(get_task_id) else None
+        now_utc = datetime.now(UTC)
+        msg = f"KeelCI early-stopped before trial execution: {reason}"
+
+        try:
+            tr_mod = importlib.import_module("harbor.models.trial.result")
+            trial_result_cls = tr_mod.TrialResult
+            exc_info_cls = tr_mod.ExceptionInfo
+            agent_info_cls = tr_mod.AgentInfo
+            model_info_cls = getattr(tr_mod, "ModelInfo", None)
+
+            agent_cfg = getattr(trial_config, "agent", None)
+            agent_name = str(getattr(agent_cfg, "name", None) or "unknown")
+            agent_version = str(getattr(agent_cfg, "version", None) or "unknown")
+            model_info = None
+            raw_model_name = getattr(agent_cfg, "model_name", None)
+            if (
+                model_info_cls is not None
+                and isinstance(raw_model_name, str)
+                and raw_model_name.strip()
+            ):
+                clean_model = raw_model_name.strip()
+                if "/" in clean_model:
+                    provider, model_slug = clean_model.split("/", 1)
+                else:
+                    provider, model_slug = "unknown", clean_model
+                model_info = model_info_cls(name=model_slug, provider=provider)
+
+            if task_id is None:
+                task_id_mod = importlib.import_module("harbor.models.task.id")
+                local_task_id_cls = getattr(task_id_mod, "LocalTaskId", None)
+                task_path = getattr(task_obj, "path", None)
+                if local_task_id_cls is not None:
+                    task_id = local_task_id_cls(path=Path(str(task_path or task_name)))
+
+            raw_checksum = getattr(task_obj, "checksum", None)
+            task_checksum = str(raw_checksum) if isinstance(raw_checksum, str) else ""
+            raw_source = getattr(task_obj, "source", None)
+            source = str(raw_source) if isinstance(raw_source, str) else None
+
+            exc_kwargs: dict[str, Any] = {
+                "exception_type": "CancelledError",
+                "exception_message": msg,
+                "exception_traceback": "",
+                "occurred_at": now_utc,
+            }
+            kwargs: dict[str, Any] = {
+                "task_name": task_name,
+                "trial_name": trial_name,
+                "trial_uri": f"file://cancelled/{trial_name}",
+                "task_checksum": task_checksum,
+                "source": source,
+                "config": trial_config,
+                "agent_info": agent_info_cls(
+                    name=agent_name,
+                    version=agent_version,
+                    model_info=model_info,
+                ),
+                "started_at": now_utc,
+                "finished_at": now_utc,
+                "exception_info": exc_info_cls(**exc_kwargs),
+            }
+            if task_id is not None:
+                kwargs["task_id"] = task_id
+            return trial_result_cls(**kwargs)
+        except Exception:
+            return {
+                "task_name": task_name,
+                "trial_name": trial_name,
+                "exception_info": {
+                    "exception_type": "CancelledError",
+                    "exception_message": msg,
+                },
+            }
+
+    def install_queue_interceptor(self, job: Any) -> None:
+        """Wrap Harbor 0.26.0 ``job._trial_queue._run_trial`` to short-circuit cancelled trials."""
+        queue = getattr(job, "_trial_queue", None)
+        if queue is None:
+            return
+        orig_run = getattr(queue, "_run_trial", None)
+        if not callable(orig_run) or id(queue) in self._wrapped_queues:
+            return
+
+        controller = self
+
+        async def _keelci_guarded_run_trial(trial_config: Any) -> Any:
+            if controller._cancelled:
+                return controller._build_cancelled_trial_result(
+                    trial_config,
+                    controller._cancel_reason or "early-stopped",
+                )
+            sem = getattr(queue, "_semaphore", None)
+            exec_retries = getattr(queue, "_execute_trial_with_retries", None)
+            if sem is not None and callable(exec_retries):
+                async with sem:
+                    if controller._cancelled:
+                        return controller._build_cancelled_trial_result(
+                            trial_config,
+                            controller._cancel_reason or "early-stopped",
+                        )
+                    return await exec_retries(trial_config)
+            return await orig_run(trial_config)
+
+        queue._run_trial = _keelci_guarded_run_trial
+        self._wrapped_queues.add(id(queue))
 
     def attach_tasks(self, tasks: Iterable[asyncio.Task[Any]]) -> None:
         """Register in-flight ``asyncio.Task`` handles for local cancellation."""
@@ -738,6 +1159,9 @@ class LocalJobController:
     async def cancel_job(self, job_id: str, reason: str) -> None:
         """Halt remaining local trial configs and cancel pending tasks idempotently."""
         clean_job_id = job_id.strip() or "local-job"
+        self._cancelled = True
+        if not self._cancel_reason:
+            self._cancel_reason = reason
 
         try:
             current_task = asyncio.current_task()
@@ -862,6 +1286,7 @@ class KeelCIPlugin:
         capture_hooks: Sequence[CaptureHookProtocol] | None = None,
         persist_traces: bool | str = True,
         on_trace: Callable[[EProcessTracePoint, TrialFingerprint], None] | None = None,
+        gpu_hourly_rate_usd: float | str | None = None,
         **extra_kwargs: Any,
     ) -> None:
         if extra_kwargs:
@@ -939,6 +1364,16 @@ class KeelCIPlugin:
 
         self._persist_traces = _coerce_bool(persist_traces, field_name="persist_traces")
         self._on_trace = on_trace
+        parsed_gpu_rate = _coerce_optional_float(
+            gpu_hourly_rate_usd, field_name="gpu_hourly_rate_usd"
+        )
+        if parsed_gpu_rate is not None and parsed_gpu_rate < 0.0:
+            raise ValueError(
+                f"gpu_hourly_rate_usd must be >= 0.0, got {gpu_hourly_rate_usd!r}"
+            )
+        self._gpu_hourly_rate_usd: float | None = (
+            parsed_gpu_rate if parsed_gpu_rate is not None and parsed_gpu_rate > 0.0 else None
+        )
 
         # Runtime state initialized during on_job_start(job).
         self._lock = asyncio.Lock()
@@ -964,7 +1399,7 @@ class KeelCIPlugin:
         self._total_tasks: int = 0
         self._eprocess: PairedONSEProcess | None = None
 
-        self._heap: list[tuple[int, str, TrialFingerprint]] = []
+        self._heap: list[tuple[int, str, TrialFingerprint | None]] = []
         self._queued_ranks: set[int] = set()
         self._next_pi_idx: int = 0
         self._pending_replicates: dict[str, list[TrialFingerprint]] = {}
@@ -1043,6 +1478,7 @@ class KeelCIPlugin:
                     run_id=resolved_run_id,
                     lock_sha256=self._lock_sha256,
                     anchor_tag=anchor_tag,
+                    gpu_hourly_rate_usd=self._gpu_hourly_rate_usd,
                 )
 
         if resolved_run_id is None:
@@ -1142,7 +1578,7 @@ class KeelCIPlugin:
             trajectory: ATIFTrajectory | None = None
             if traj_path is not None and traj_path.is_file():
                 try:
-                    trajectory = load_atif_trajectory(traj_path)
+                    trajectory = _load_atif_trajectory_compat(traj_path)
                 except ATIFValidationError:
                     trajectory = None
 
@@ -1327,12 +1763,21 @@ class KeelCIPlugin:
 
         # Step 3: Pre-commit deterministic task permutation pi before any trial finishes.
         # Filter out tasks absent from baseline_fps so _next_pi_idx can never stall in the heap.
-        job_tasks, job_counts, job_len = self._extract_job_plan(job)
+        job_tasks, raw_job_counts, job_len = self._extract_job_plan(job)
+        job_counts: dict[str, int] = {}
+        for raw_tid, cnt in raw_job_counts.items():
+            matched_tid = _match_known_task_id(raw_tid, self._baseline_fps) or raw_tid
+            job_counts[matched_tid] = job_counts.get(matched_tid, 0) + cnt
+
         if self._configured_task_order is not None:
             pi_order = []
+            seen_pi: set[str] = set()
             for tid in self._configured_task_order:
-                if tid in self._baseline_fps:
-                    pi_order.append(tid)
+                matched = _match_known_task_id(tid, self._baseline_fps)
+                if matched is not None:
+                    if matched not in seen_pi:
+                        seen_pi.add(matched)
+                        pi_order.append(matched)
                 else:
                     self._warnings.append(
                         f"Excluding task {tid!r} from pi_order: no matching baseline fingerprint"
@@ -1340,9 +1785,13 @@ class KeelCIPlugin:
         else:
             candidate_pool = job_tasks if job_tasks else sorted(self._baseline_fps.keys())
             pi_order = []
+            seen_pi = set()
             for tid in sorted(set(candidate_pool)):
-                if tid in self._baseline_fps:
-                    pi_order.append(tid)
+                matched = _match_known_task_id(tid, self._baseline_fps)
+                if matched is not None:
+                    if matched not in seen_pi:
+                        seen_pi.add(matched)
+                        pi_order.append(matched)
                 else:
                     self._warnings.append(
                         f"Excluding task {tid!r} from pi_order: no matching baseline fingerprint"
@@ -1357,6 +1806,20 @@ class KeelCIPlugin:
 
         self._pi_order = pi_order
         self._pi_rank = {tid: idx for idx, tid in enumerate(pi_order)}
+        # Align Harbor's local execution queue with the pre-committed pi_order so
+        # sequential (-n 1) GPU runs step immediately without out-of-order heap stalls.
+        remaining_cfgs = getattr(job, "_remaining_trial_configs", None)
+        if isinstance(remaining_cfgs, list) and len(remaining_cfgs) > 1:
+            fallback_rank = len(self._pi_rank)
+
+            def _cfg_pi_sort_key(cfg_item: Any) -> int:
+                raw_tid = _extract_task_id_from_config(cfg_item)
+                if raw_tid is None:
+                    return fallback_rank
+                canonical = _match_known_task_id(raw_tid, self._pi_rank)
+                return self._pi_rank.get(canonical, fallback_rank) if canonical else fallback_rank
+
+            remaining_cfgs.sort(key=_cfg_pi_sort_key)
         self._expected_replicates = {
             tid: (
                 self._replicates_per_task
@@ -1477,6 +1940,11 @@ class KeelCIPlugin:
                 f"Unable to resolve task_id from TrialHookEvent for {trial_dir}"
             )
 
+        if self._pi_rank:
+            matched_id = _match_known_task_id(task_id, self._pi_rank)
+            if matched_id is not None:
+                task_id = matched_id
+
         return task_id, trial_dir, raw_result
 
     def _inspect_result_infra_exception(
@@ -1593,8 +2061,39 @@ class KeelCIPlugin:
                 trial_dir=trial_dir,
                 allow_incomplete=True,
                 lock_sha256=self._lock_sha256,
+                gpu_hourly_rate_usd=self._gpu_hourly_rate_usd,
             )
             if stored is None:
+                is_cancelled_exc = (
+                    pre_exc_type is not None and "CancelledError" in pre_exc_type
+                )
+                rank = self._pi_rank.get(task_id)
+                if (
+                    not is_cancelled_exc
+                    and not self._cancel_triggered
+                    and not self._infra_error
+                    and rank is not None
+                    and task_id in self._baseline_fps
+                    and rank >= self._next_pi_idx
+                    and rank not in self._queued_ranks
+                    and task_id not in self._evaluated_task_set
+                ):
+                    self._warnings.append(
+                        f"Skipping incomplete trial on planned task {task_id!r} "
+                        "(missing trajectory.json) to keep pi-order ONS draining"
+                    )
+                    remaining_k = max(0, self._expected_replicates.get(task_id, 1) - 1)
+                    self._expected_replicates[task_id] = remaining_k
+                    prior_reps = self._pending_replicates.get(task_id, [])
+                    if remaining_k <= len(prior_reps):
+                        self._queued_ranks.add(rank)
+                        if prior_reps:
+                            task_fp = _aggregate_task_fingerprints(task_id, prior_reps)
+                            self._candidate_fps[task_id] = task_fp
+                            heapq.heappush(self._heap, (rank, task_id, task_fp))
+                        else:
+                            heapq.heappush(self._heap, (rank, task_id, None))
+                        await self._drain_heap(store)
                 return None
 
             if stored.exception_type is not None:
@@ -1627,7 +2126,7 @@ class KeelCIPlugin:
             trajectory: ATIFTrajectory | None = None
             if traj_path is not None:
                 try:
-                    trajectory = load_atif_trajectory(traj_path)
+                    trajectory = _load_atif_trajectory_compat(traj_path)
                 except ATIFValidationError:
                     trajectory = None
 
@@ -1639,12 +2138,13 @@ class KeelCIPlugin:
                 prompt_tokens_includes_cached=self._prompt_tokens_includes_cached,
                 trajectory=trajectory,
             )
-            store.save_fingerprint(cand_fp.to_db_record())
-            self._notify_capture_hooks(stored)
-
-            # Once early stopping or infra failure has latched, skip further ONS stepping.
+            # Once early stopping or infra failure has latched, do NOT persist post-cancel
+            # straggler fingerprints (which would leak into DuckDB reports under -n > 1).
             if self._cancel_triggered or self._infra_error:
                 return cand_fp
+
+            store.save_fingerprint(cand_fp.to_db_record())
+            self._notify_capture_hooks(stored)
 
             rank = self._pi_rank.get(task_id)
             is_planned_task = rank is not None and task_id in self._baseline_fps
@@ -1710,43 +2210,50 @@ class KeelCIPlugin:
             self._queued_ranks.add(rank)
             heapq.heappush(self._heap, (rank, task_id, task_fp))
 
-            while self._heap and self._heap[0][0] == self._next_pi_idx:
-                if self._cancel_triggered or self._infra_error:
-                    break
-                _, queued_task_id, queued_fp = heapq.heappop(self._heap)
-                base_fp = self._baseline_fps[queued_task_id]
-                anchor_fp = (
-                    self._anchor_fps.get(queued_task_id)
-                    if self._anchor_fps is not None
-                    else None
-                )
-                trace = self._eprocess.step_fingerprints(
-                    cand=queued_fp,
-                    base=base_fp,
-                    anchor=anchor_fp,
-                    eps=self._eps,
-                )
-                self._next_pi_idx += 1
-                self._evaluated_task_ids.append(queued_task_id)
-                self._evaluated_task_set.add(queued_task_id)
-
-                if self._persist_traces:
-                    store.save_eprocess_trace(trace.to_db_record())
-                if self._on_trace is not None:
-                    self._on_trace(trace, queued_fp)
-
-                if trace.stopped_early:
-                    await self._trigger_cancel(
-                        reason=(
-                            f"Anytime-valid early stop at task {queued_task_id!r} "
-                            f"(pair_idx={trace.pair_idx}, E_dual={trace.e_dual:.4f} >= "
-                            f"{self._eprocess.threshold:.4f})"
-                        ),
-                        exit_code=ExitCode.DRIFT_DETECTED,
-                    )
-                    break
-
+            await self._drain_heap(store)
             return cand_fp
+
+    async def _drain_heap(self, store: DuckDBTrajectoryStore) -> None:
+        """Drain contiguous pi-order ranks from ``self._heap`` into ``PairedONSEProcess``."""
+        assert self._eprocess is not None
+        while self._heap and self._heap[0][0] == self._next_pi_idx:
+            if self._cancel_triggered or self._infra_error:
+                break
+            _, queued_task_id, queued_fp = heapq.heappop(self._heap)
+            if queued_fp is None:
+                self._next_pi_idx += 1
+                continue
+            base_fp = self._baseline_fps[queued_task_id]
+            anchor_fp = (
+                self._anchor_fps.get(queued_task_id)
+                if self._anchor_fps is not None
+                else None
+            )
+            trace = self._eprocess.step_fingerprints(
+                cand=queued_fp,
+                base=base_fp,
+                anchor=anchor_fp,
+                eps=self._eps,
+            )
+            self._next_pi_idx += 1
+            self._evaluated_task_ids.append(queued_task_id)
+            self._evaluated_task_set.add(queued_task_id)
+
+            if self._persist_traces:
+                store.save_eprocess_trace(trace.to_db_record())
+            if self._on_trace is not None:
+                self._on_trace(trace, queued_fp)
+
+            if trace.stopped_early:
+                await self._trigger_cancel(
+                    reason=(
+                        f"Anytime-valid early stop at task {queued_task_id!r} "
+                        f"(pair_idx={trace.pair_idx}, E_dual={trace.e_dual:.4f} >= "
+                        f"{self._eprocess.threshold:.4f})"
+                    ),
+                    exit_code=ExitCode.DRIFT_DETECTED,
+                )
+                break
 
     async def on_job_end(self, job_result: Any) -> None:
         """Harbor 0.26.0 lifecycle hook: finalize gate summary and close owned store."""
@@ -1799,6 +2306,67 @@ class KeelCIPlugin:
             if self._owns_store and self._store is not None:
                 self._store.close()
                 self._store = None
+
+            logger.info("\n%s", self.format_final_summary())
+
+    def format_final_summary(self) -> str:
+        """Render a concise multi-line terminal/log summary of the completed gate run."""
+        gate = self.gate_result
+        eff_exit = self.exit_code
+        if self._infra_error or eff_exit == ExitCode.INFRA_ERROR:
+            verdict_str = "RUN ERROR"
+        elif self._hard_boundary_triggered:
+            verdict_str = "BLOCKED — SAFETY RULE"
+        elif eff_exit == ExitCode.DRIFT_DETECTED:
+            verdict_str = "BLOCKED — EARLY STOP"
+        else:
+            verdict_str = "PASSED"
+
+        matched_ids = [tid for tid in self._candidate_fps if tid in self._baseline_fps]
+        acc_line = "n/a"
+        cost_line = "n/a"
+        if matched_ids:
+            rew_pairs: list[tuple[float, float]] = []
+            cost_pairs: list[tuple[float, float]] = []
+            for t in matched_ids:
+                b_fp = self._baseline_fps[t]
+                c_fp = self._candidate_fps[t]
+                if b_fp.reward is not None and c_fp.reward is not None:
+                    rew_pairs.append((b_fp.reward, c_fp.reward))
+                if b_fp.cost_usd is not None and c_fp.cost_usd is not None:
+                    cost_pairs.append((b_fp.cost_usd, c_fp.cost_usd))
+            if rew_pairs:
+                b_mean = sum(b for b, _ in rew_pairs) / len(rew_pairs)
+                c_mean = sum(c for _, c in rew_pairs) / len(rew_pairs)
+                acc_line = (
+                    f"{b_mean * 100:.1f}% -> {c_mean * 100:.1f}% "
+                    f"({(c_mean - b_mean) * 100:+.1f}%)"
+                )
+            if cost_pairs:
+                bc_mean = sum(b for b, _ in cost_pairs) / len(cost_pairs)
+                cc_mean = sum(c for _, c in cost_pairs) / len(cost_pairs)
+                cost_line = (
+                    f"${bc_mean:.4f} -> ${cc_mean:.4f} ({_fmt_signed_usd(cc_mean - bc_mean)})"
+                )
+
+        final_e = gate.final_e_dual if gate is not None else 1.0
+        max_e = gate.max_e_dual if gate is not None else 1.0
+        p_bound = gate.p_value_bound if gate is not None else 1.0
+        lines = [
+            f"=== KeelCI Gate Summary ({self._gate_run_id}) ===",
+            f"Verdict   : {verdict_str}",
+            f"Tasks     : {self.evaluated_tasks}/{self.total_tasks} evaluated "
+            f"({self.compute_savings_pct:.1f}% compute saved)",
+            f"Accuracy  : {acc_line}",
+            f"Cost/Task : {cost_line}",
+            f"Risk Score: E_dual={final_e:.2f} (max {max_e:.2f}, p_bound={p_bound:.4f})",
+        ]
+        if self._stop_reason:
+            lines.append(f"Reason    : {self._stop_reason}")
+        if self._db_path is not None:
+            lines.append(f"Dashboard : uv run keelci dashboard --db-path {self._db_path}")
+        lines.append("=" * len(lines[0]))
+        return "\n".join(lines)
 
     @property
     def evaluated_tasks(self) -> int:

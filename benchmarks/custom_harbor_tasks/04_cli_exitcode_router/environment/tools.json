@@ -1,0 +1,39 @@
+{
+  "tools": [
+    {
+      "name": "mcp://exit-taxonomy/get_exit_codes",
+      "transport": "mcp-stdio",
+      "description": "Return KeelCI exit codes 0..6 and precedence ordering.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "precedence": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "ok",
+          "precedence"
+        ]
+      }
+    }
+  ]
+}

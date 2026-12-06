@@ -1,0 +1,6 @@
+{
+  "retryable_codes": [429, 500, 502, 503, 504],
+  "default_max_retries": 3,
+  "default_base_delay": 0.5,
+  "default_max_delay": 8.0
+}

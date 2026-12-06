@@ -4,13 +4,32 @@ build-backend = "hatchling.build"
 
 [project]
 name = "keelci"
-version = "0.1.0"
-description = "Drift detection, anytime-valid early stopping, 3-way MCP contract locking, causal attribution, and overfit-proof control pruning for Harbor AI agent evaluations."
+version = "0.2.0"
+description = "Fast, trustworthy CI regression gating for AI agents — catch accuracy drops, cost spikes, safety rule violations, and MCP tool drift early."
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "Apache-2.0" }
-authors = [{ name = "KeelCI Maintainers" }]
-keywords = ["ai-agents", "evaluation", "harbor", "drift-detection", "mcp", "harness-engineering"]
+license = { file = "LICENSE" }
+authors = [{ name = "Ghsoun Zin" }]
+keywords = [
+    "ai-agents",
+    "evaluation",
+    "harbor",
+    "drift-detection",
+    "early-stopping",
+    "mcp",
+    "ci-cd",
+    "harness-engineering",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
+
 dependencies = [
     "pydantic>=2.9.0",
     "pyyaml>=6.0.2",
@@ -18,6 +37,12 @@ dependencies = [
     "rich>=13.9.0",
     "duckdb>=1.1.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/g-zin/KeelCI"
+Repository = "https://github.com/g-zin/KeelCI"
+Documentation = "https://github.com/g-zin/KeelCI#readme"
+Issues = "https://github.com/g-zin/KeelCI/issues"
 
 [project.optional-dependencies]
 harbor = [
@@ -61,3 +86,5 @@ mypy_path = "src"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 2

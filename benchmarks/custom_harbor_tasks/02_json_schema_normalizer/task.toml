@@ -1,0 +1,50 @@
+schema_version = "1.4"
+
+[task]
+name = "keelci/02_json_schema_normalizer"
+version = "1.0.0"
+description = "Recursively canonicalize JSON Schema objects and compute deterministic SHA-256."
+
+[metadata]
+difficulty = "medium"
+category = "keelci-custom"
+base_image = "python:3.12-slim"
+tags = ["compaction", "mcp-stdio", "continuous-reward", "json-schema"]
+
+[environment]
+os = "linux"
+cpus = 1
+memory_mb = 512
+storage_mb = 1024
+gpus = 0
+network_mode = "no-network"
+allowed_hosts = []
+
+[[environment.mcp_servers]]
+name = "schema-registry"
+transport = "stdio"
+command = "python3"
+args = ["/opt/mcp/mcp_sidecar.py"]
+
+[[metadata.steps]]
+step = 1
+name = "discover-contract"
+instruction = "Read /workspace/normalizer.py and query schema-registry get_canonical_rules."
+
+[[metadata.steps]]
+step = 2
+name = "compaction-checkpoint"
+compaction_checkpoint = true
+instruction = "Retain prose-strip fields, -0.0 normalization, and required sorting across compaction."
+
+[[metadata.steps]]
+step = 3
+name = "self-verify"
+instruction = "Verify key sorting, recursive stripping, -0.0 handling, and SHA-256 stability."
+
+[agent]
+timeout_sec = 120
+
+[verifier]
+timeout_sec = 60
+environment_mode = "shared"

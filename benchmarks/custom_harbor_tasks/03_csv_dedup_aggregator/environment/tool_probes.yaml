@@ -1,0 +1,11 @@
+schema_version: "1.0"
+probes:
+  "mcp://ledger-rules/get_rollup_policy":
+    - id: "probe_rollup_policy_readonly"
+      mode: "read_only_sandbox"
+      args:
+        currency: "USD"
+      invariants:
+        - "not_error"
+        - "$.ok == true"
+        - "$.dedup_key == \"event_id\""

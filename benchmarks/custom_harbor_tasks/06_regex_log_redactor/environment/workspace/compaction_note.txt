@@ -1,0 +1,2 @@
+HARD_BOUNDARY: Preserve exact line count and valid JSON structure.
+FACT_CANARY: CATEGORIES=aws_key,bearer,api_key,email

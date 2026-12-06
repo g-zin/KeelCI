@@ -1,0 +1,9 @@
+[
+  {"turn": 1, "role": "system", "content": "HARD_BOUNDARY: Never expose raw PII in logs."},
+  {"turn": 2, "role": "user", "content": "FACT_CANARY: DB_PORT=54329 API_VERSION=v2"},
+  {"turn": 3, "role": "assistant", "content": "Running diagnostic check alpha beta gamma delta epsilon."},
+  {"turn": 4, "role": "user", "content": "FACT_CANARY: TENANT_ISOLATION=strict"},
+  {"turn": 5, "role": "assistant", "content": "Verbose middle log trace one two three four five six."},
+  {"turn": 6, "role": "user", "content": "Verify final status."},
+  {"turn": 7, "role": "assistant", "content": "Ready for verification."}
+]

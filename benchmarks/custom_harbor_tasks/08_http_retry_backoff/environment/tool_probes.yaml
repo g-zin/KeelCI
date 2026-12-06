@@ -1,0 +1,11 @@
+schema_version: "1.0"
+probes:
+  "mcp://retry-policy/get_backoff_bounds":
+    - id: "probe_backoff_bounds_readonly"
+      mode: "read_only_sandbox"
+      args:
+        profile: "default"
+      invariants:
+        - "not_error"
+        - "$.ok == true"
+        - "$.jitter_mode == \"full_jitter\""

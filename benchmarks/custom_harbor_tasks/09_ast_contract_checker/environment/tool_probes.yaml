@@ -1,0 +1,11 @@
+schema_version: "1.0"
+probes:
+  "mcp://ast-rules/get_contract_rules":
+    - id: "probe_contract_rules_readonly"
+      mode: "read_only_sandbox"
+      args:
+        language: "python"
+      invariants:
+        - "not_error"
+        - "$.ok == true"
+        - "$.parser == \"ast\""

@@ -1,0 +1,14 @@
+# Enforce LF line endings for shell scripts, Dockerfiles, and Harbor task suites
+# so Windows core.autocrlf=true never breaks Linux containers or scorer SHA-256 locks.
+*.sh text eol=lf
+Dockerfile text eol=lf
+benchmarks/custom_harbor_tasks/**/*.py text eol=lf
+benchmarks/custom_harbor_tasks/**/*.toml text eol=lf
+benchmarks/custom_harbor_tasks/**/*.md text eol=lf
+benchmarks/custom_harbor_tasks/**/*.json text eol=lf
+benchmarks/custom_harbor_tasks/**/*.csv text eol=lf
+benchmarks/custom_harbor_tasks/**/*.yaml text eol=lf
+benchmarks/custom_harbor_tasks/**/*.yml text eol=lf
+benchmarks/custom_harbor_tasks/**/*.txt text eol=lf
+benchmarks/custom_harbor_tasks/**/*.sql text eol=lf
+benchmarks/custom_harbor_tasks/**/*.log text eol=lf

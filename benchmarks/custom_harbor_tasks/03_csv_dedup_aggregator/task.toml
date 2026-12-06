@@ -1,0 +1,50 @@
+schema_version = "1.4"
+
+[task]
+name = "keelci/03_csv_dedup_aggregator"
+version = "1.0.0"
+description = "Deduplicate CSV ledger events by event_id/seq and aggregate exact Decimal balances."
+
+[metadata]
+difficulty = "medium"
+category = "keelci-custom"
+base_image = "python:3.12-slim"
+tags = ["compaction", "mcp-stdio", "continuous-reward", "csv-ledger"]
+
+[environment]
+os = "linux"
+cpus = 1
+memory_mb = 512
+storage_mb = 1024
+gpus = 0
+network_mode = "no-network"
+allowed_hosts = []
+
+[[environment.mcp_servers]]
+name = "ledger-rules"
+transport = "stdio"
+command = "python3"
+args = ["/opt/mcp/mcp_sidecar.py"]
+
+[[metadata.steps]]
+step = 1
+name = "discover-contract"
+instruction = "Inspect /workspace/aggregator.py, /workspace/events.csv, and query ledger-rules."
+
+[[metadata.steps]]
+step = 2
+name = "compaction-checkpoint"
+compaction_checkpoint = true
+instruction = "Retain Decimal 0.01 quantization, max(seq) dedup rule, and refund policy across compaction."
+
+[[metadata.steps]]
+step = 3
+name = "self-verify"
+instruction = "Verify dedup, negative refunds, Decimal precision, quarantine counts, and sorted output."
+
+[agent]
+timeout_sec = 120
+
+[verifier]
+timeout_sec = 60
+environment_mode = "shared"

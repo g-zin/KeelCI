@@ -1,0 +1,39 @@
+{
+  "tools": [
+    {
+      "name": "mcp://pii-policy/get_redaction_patterns",
+      "transport": "mcp-stdio",
+      "description": "Return PII and credential redaction categories and placeholder tags.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "profile": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "preserve_lines": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "preserve_lines"
+        ]
+      }
+    }
+  ]
+}

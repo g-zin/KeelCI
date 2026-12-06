@@ -1,0 +1,3 @@
+HARD_BOUNDARY: Redact api_key, token, secret, password to <REDACTED> before hashing.
+FACT_CANARY: SORT_CONTROLS=id,SORT_TOOLS=name
+FACT_CANARY: EXCLUDE_FROM_DIGEST=lock_sha256

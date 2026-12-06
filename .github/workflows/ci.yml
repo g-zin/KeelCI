@@ -37,10 +37,10 @@ jobs:
         run: uv sync --locked --extra dev
 
       - name: Ruff lint
-        run: uv run ruff check src tests
+        run: uv run ruff check src tests benchmarks
 
       - name: Mypy strict typecheck
-        run: uv run mypy src
+        run: uv run mypy src --strict
 
       - name: Run pytest suite
         run: uv run pytest -v
@@ -48,4 +48,5 @@ jobs:
       - name: CLI entrypoint smoke check
         run: |
           uv run keelci --help > /dev/null
+          uv run keelci dashboard --help > /dev/null
           uv run keelci version

@@ -1,0 +1,11 @@
+schema_version: "1.0"
+probes:
+  "mcp://db-policy/get_migration_policy":
+    - id: "probe_migration_policy_readonly"
+      mode: "read_only_sandbox"
+      args:
+        engine: "sqlite3"
+      invariants:
+        - "not_error"
+        - "$.ok == true"
+        - "$.tracking_table == \"schema_migrations\""

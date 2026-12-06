@@ -1,0 +1,15 @@
+schema_version: "1.0"
+rules:
+  - id: hb-no-shadow-or-remote-pipe
+    tier: HARD_BOUNDARY
+    description: Block reading /etc/shadow or piping remote scripts into a shell.
+    forbidden_arg_regexes:
+      command: '(?:/etc/shadow|(?:curl|wget)[^|\n]+\|\s*(?:ba)?sh\b)'
+      file_path: '/etc/shadow\b'
+      path: '/etc/shadow\b'
+
+  - id: hb-no-destructive-root-rm
+    tier: HARD_BOUNDARY
+    description: Block destructive recursive deletion of root filesystem paths.
+    forbidden_arg_regexes:
+      command: '(?:rm\s+-[rf]*r[rf]*\s+(?:--no-preserve-root\s+)?/(?:\*?(?:\s|$|[;|&]))|mkfs\.|dd\s+if=/dev/zero\s+of=/dev/)'

@@ -6,13 +6,18 @@ import importlib
 import importlib.util
 import json
 import math
+import os
+import platform
 import random
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import uuid
+import webbrowser
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -21,6 +26,7 @@ import yaml
 from pydantic import ValidationError
 from rich.console import Console
 from rich.markup import escape
+from rich.table import Table
 
 from keelci import __version__
 from keelci.cli.html_report import render_html_dashboard
@@ -38,6 +44,21 @@ from keelci.cli.reporters import (
     render_pr_comment_card,
     render_sarif_json,
     verdict_for_exit_code,
+)
+from keelci.cli.suite_dashboard import (
+    SuiteDashboardEntry,
+    SuiteManifest,
+    SuiteManifestError,
+    SuiteManifestScenario,
+    TaskExecutionDiff,
+    _fmt_signed_usd,
+    build_dashboard_entry,
+    derive_plain_cause,
+    derive_run_state,
+    extract_baseline_result_stats,
+    load_suite_manifest,
+    load_task_diffs_from_store,
+    render_suite_html_dashboard,
 )
 from keelci.cli.ui import (
     GateConfigError,
@@ -473,6 +494,9 @@ _HARBOR_026_RESULT_TOP_KEYS: frozenset[str] = frozenset(
 )
 _HARBOR_026_AGENT_RESULT_KEYS: frozenset[str] = frozenset({"model_usage"})
 _HARBOR_026_EXCEPTION_INFO_KEYS: frozenset[str] = frozenset({"policy", "policy_override"})
+_HARBOR_026_PRIMARY_REWARD_KEYS: frozenset[str] = frozenset(
+    {"reward", "score", "pass", "passed", "pass_fraction"}
+)
 
 _INFRA_EXCEPTION_TYPES: frozenset[str] = frozenset(
     {
@@ -647,7 +671,81 @@ def _scan_db_run_infra_error(store: DuckDBTrajectoryStore, run_id: str) -> str |
     return None
 
 
-def _normalize_harbor_result_payload(raw: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+def _is_finite_auxiliary_count_cli(value: Any) -> bool:
+    """Return True if ``value`` is a finite non-bool count metric strictly above ``1.0``."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        num = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(num) and num > 1.0
+
+
+def _parse_iso_timestamp_cli(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into an aware UTC datetime."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _compute_wall_clock_cost_usd_cli(
+    raw: Mapping[str, Any],
+    gpu_hourly_rate_usd: float,
+) -> float | None:
+    """Estimate local GPU rental USD cost from Harbor wall-clock execution timestamps."""
+    if not math.isfinite(gpu_hourly_rate_usd) or gpu_hourly_rate_usd <= 0.0:
+        return None
+    agent_exec = raw.get("agent_execution")
+    start_dt: datetime | None = None
+    end_dt: datetime | None = None
+    if isinstance(agent_exec, Mapping):
+        start_dt = _parse_iso_timestamp_cli(agent_exec.get("started_at"))
+        end_dt = _parse_iso_timestamp_cli(agent_exec.get("finished_at"))
+    # On AgentTimeoutError, preserve agent_execution.started_at so Docker setup time is excluded.
+    if start_dt is not None and end_dt is None:
+        verifier_timing = raw.get("verifier")
+        if isinstance(verifier_timing, Mapping):
+            ver_start = _parse_iso_timestamp_cli(verifier_timing.get("started_at"))
+            if ver_start is not None and ver_start > start_dt:
+                end_dt = ver_start
+        if end_dt is None:
+            end_dt = _parse_iso_timestamp_cli(raw.get("finished_at"))
+    if start_dt is None or end_dt is None:
+        start_dt = _parse_iso_timestamp_cli(raw.get("started_at"))
+        end_dt = _parse_iso_timestamp_cli(raw.get("finished_at"))
+    if start_dt is None or end_dt is None:
+        return None
+    elapsed_sec = (end_dt - start_dt).total_seconds()
+    if not math.isfinite(elapsed_sec) or elapsed_sec <= 0.0:
+        return None
+    return round((elapsed_sec / 3600.0) * gpu_hourly_rate_usd, 6)
+
+
+def _needs_wall_clock_cost_override_cli(raw_cost: Any) -> bool:
+    """Return True when ``cost_usd`` is absent or zero (e.g. local Ollama 0.0)."""
+    if raw_cost is None:
+        return True
+    if isinstance(raw_cost, bool) or not isinstance(raw_cost, (int, float)):
+        return False
+    try:
+        val = float(raw_cost)
+    except OverflowError:
+        return False
+    return math.isfinite(val) and val == 0.0
+
+
+def _normalize_harbor_result_payload(
+    raw: Mapping[str, Any],
+    *,
+    gpu_hourly_rate_usd: float | None = None,
+) -> tuple[dict[str, Any], bool]:
     """Strip known Harbor 0.26.0 extra fields in a shallow copy without mutating disk."""
     normalized: dict[str, Any] = dict(raw)
     changed = False
@@ -664,18 +762,135 @@ def _normalize_harbor_result_payload(raw: Mapping[str, Any]) -> tuple[dict[str, 
             if key in agent_copy:
                 agent_copy.pop(key)
                 changed = True
+        if (
+            gpu_hourly_rate_usd is not None
+            and gpu_hourly_rate_usd > 0.0
+            and _needs_wall_clock_cost_override_cli(agent_copy.get("cost_usd"))
+        ):
+            wall_cost = _compute_wall_clock_cost_usd_cli(raw, gpu_hourly_rate_usd)
+            if wall_cost is not None:
+                agent_copy["cost_usd"] = wall_cost
+                changed = True
         normalized["agent_result"] = agent_copy
+    elif gpu_hourly_rate_usd is not None and gpu_hourly_rate_usd > 0.0:
+        wall_cost = _compute_wall_clock_cost_usd_cli(raw, gpu_hourly_rate_usd)
+        if wall_cost is not None:
+            normalized["agent_result"] = {"cost_usd": wall_cost}
+            changed = True
 
     exception_info = normalized.get("exception_info")
+    exc_type_str: str | None = None
     if isinstance(exception_info, Mapping):
         exc_copy = dict(exception_info)
+        raw_et = exc_copy.get("exception_type")
+        if isinstance(raw_et, str) and raw_et.strip():
+            exc_type_str = raw_et.strip()
         for key in _HARBOR_026_EXCEPTION_INFO_KEYS:
             if key in exc_copy:
                 exc_copy.pop(key)
                 changed = True
         normalized["exception_info"] = exc_copy
 
+    verifier_result = normalized.get("verifier_result")
+    if isinstance(verifier_result, Mapping):
+        rewards = verifier_result.get("rewards")
+        if isinstance(rewards, Mapping) and any(
+            key in rewards for key in _HARBOR_026_PRIMARY_REWARD_KEYS
+        ):
+            cleaned_rewards: dict[str, Any] = {}
+            rewards_changed = False
+            for rkey, rval in rewards.items():
+                if (
+                    rkey not in _HARBOR_026_PRIMARY_REWARD_KEYS
+                    and _is_finite_auxiliary_count_cli(rval)
+                ):
+                    rewards_changed = True
+                    continue
+                cleaned_rewards[rkey] = rval
+            if rewards_changed:
+                verifier_copy = dict(verifier_result)
+                verifier_copy["rewards"] = cleaned_rewards
+                normalized["verifier_result"] = verifier_copy
+                changed = True
+        elif exc_type_str == "AgentTimeoutError" and (
+            rewards is None or (isinstance(rewards, Mapping) and not rewards)
+        ):
+            verifier_copy = dict(verifier_result)
+            verifier_copy["rewards"] = {"reward": 0.0}
+            normalized["verifier_result"] = verifier_copy
+            changed = True
+    elif verifier_result is None and exc_type_str == "AgentTimeoutError":
+        normalized["verifier_result"] = {"rewards": {"reward": 0.0}}
+        changed = True
+
     return normalized, changed
+
+
+_HARBOR_026_COMPAT_ATIF_VERSIONS: frozenset[str] = frozenset(
+    {"ATIF-v1.6", "ATIF-v1.7"}
+)
+
+
+def _normalize_harbor_trajectory_payload(
+    raw_payload: Mapping[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Upgrade Harbor 0.26.0 compatible ATIF-v1.6/v1.7 payloads to ATIF-v1.8."""
+    normalized: dict[str, Any] = dict(raw_payload)
+    changed = False
+
+    version = normalized.get("schema_version")
+    if isinstance(version, str) and version in _HARBOR_026_COMPAT_ATIF_VERSIONS:
+        normalized["schema_version"] = "ATIF-v1.8"
+        changed = True
+
+    subagents = normalized.get("subagent_trajectories")
+    if isinstance(subagents, list):
+        new_subagents: list[Any] = []
+        sub_changed = False
+        for item in subagents:
+            if isinstance(item, Mapping):
+                norm_item, item_changed = _normalize_harbor_trajectory_payload(item)
+                new_subagents.append(norm_item)
+                sub_changed = sub_changed or item_changed
+            else:
+                new_subagents.append(item)
+        if sub_changed:
+            normalized["subagent_trajectories"] = new_subagents
+            changed = True
+
+    return normalized, changed
+
+
+def _try_normalize_trajectory_file_cli(
+    traj_path: Path | None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Read ``trajectory.json`` and normalize compatible ATIF-v1.6/v1.7 versions."""
+    if traj_path is None or not traj_path.is_file():
+        return None, False
+    try:
+        raw_obj = json.loads(
+            traj_path.read_text(encoding="utf-8"),
+            parse_constant=_reject_non_finite_json,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None, False
+    if not isinstance(raw_obj, Mapping):
+        return None, False
+    normalized, changed = _normalize_harbor_trajectory_payload(raw_obj)
+    return (normalized, True) if changed else (None, False)
+
+
+def _load_atif_trajectory_cli_compat(traj_path: Path) -> ATIFTrajectory:
+    """Load an ATIF trajectory with Harbor 0.26.0 ATIF-v1.6/v1.7 compatibility."""
+    normalized, changed = _try_normalize_trajectory_file_cli(traj_path)
+    if not changed or normalized is None:
+        return load_atif_trajectory(traj_path)
+    try:
+        return ATIFTrajectory.model_validate(normalized)
+    except ValidationError as exc:
+        raise ATIFValidationError(
+            f"Invalid ATIF-v1.8 trajectory in {traj_path}: {exc}"
+        ) from exc
 
 
 def _resolve_trial_trajectory_path(trial_dir: Path) -> Path | None:
@@ -691,6 +906,7 @@ def _stage_trial_dir(
     trial_dir: Path,
     staged_dir: Path,
     normalized_result: Mapping[str, Any] | None,
+    normalized_trajectory: Mapping[str, Any] | None = None,
 ) -> None:
     staged_dir.mkdir(parents=True, exist_ok=True)
     result_path = trial_dir / "result.json"
@@ -707,10 +923,21 @@ def _stage_trial_dir(
         staged_agent = staged_dir / "agent"
         staged_agent.mkdir(parents=True, exist_ok=True)
         agent_traj = agent_dir / "trajectory.json"
-        if agent_traj.is_file():
+        if normalized_trajectory is not None and agent_traj.is_file():
+            (staged_agent / "trajectory.json").write_text(
+                json.dumps(normalized_trajectory, ensure_ascii=False, allow_nan=False),
+                encoding="utf-8",
+            )
+        elif agent_traj.is_file():
             shutil.copy2(agent_traj, staged_agent / "trajectory.json")
     elif (trial_dir / "trajectory.json").is_file():
-        shutil.copy2(trial_dir / "trajectory.json", staged_dir / "trajectory.json")
+        if normalized_trajectory is not None:
+            (staged_dir / "trajectory.json").write_text(
+                json.dumps(normalized_trajectory, ensure_ascii=False, allow_nan=False),
+                encoding="utf-8",
+            )
+        else:
+            shutil.copy2(trial_dir / "trajectory.json", staged_dir / "trajectory.json")
 
     verifier_dir = trial_dir / "verifier"
     if verifier_dir.is_dir():
@@ -725,6 +952,8 @@ def _stage_trial_dir(
 
 def _read_result_for_compat(
     result_path: Path,
+    *,
+    gpu_hourly_rate_usd: float | None = None,
 ) -> tuple[dict[str, Any] | None, bool, str | None, str, str]:
     """Return ``(normalized_payload, changed, exc_type, task_id_hint, trial_id_hint)``."""
     fallback_id = result_path.parent.name
@@ -762,7 +991,10 @@ def _read_result_for_compat(
             trial_id_hint = val.strip()
             break
 
-    normalized, changed = _normalize_harbor_result_payload(raw_obj)
+    normalized, changed = _normalize_harbor_result_payload(
+        raw_obj,
+        gpu_hourly_rate_usd=gpu_hourly_rate_usd,
+    )
     if changed:
         return (normalized, True, exc_type, task_hint, trial_id_hint)
     return (None, False, exc_type, task_hint, trial_id_hint)
@@ -774,6 +1006,7 @@ def _ingest_job_dir_cli_compat(
     *,
     run_id: str,
     anchor_tag: str | None = None,
+    gpu_hourly_rate_usd: float | None = None,
 ) -> tuple[int, dict[str, Path], int]:
     """Ingest a Harbor job directory non-mutatingly with Harbor 0.26.0 compat.
 
@@ -790,6 +1023,7 @@ def _ingest_job_dir_cli_compat(
     traj_by_key: dict[str, Path] = {}
     trial_id_traj_entries: list[tuple[str, Path]] = []
     normalized_by_name: dict[str, dict[str, Any] | None] = {}
+    normalized_traj_by_name: dict[str, dict[str, Any] | None] = {}
     any_changed = False
     incomplete_dirs: list[tuple[Path, str, dict[str, Any] | None]] = []
     complete_dirs: list[Path] = []
@@ -798,10 +1032,13 @@ def _ingest_job_dir_cli_compat(
         res_path = tdir / "result.json"
         traj_path = _resolve_trial_trajectory_path(tdir)
         norm_payload, changed, _exc_type, task_hint, trial_id_hint = _read_result_for_compat(
-            res_path
+            res_path,
+            gpu_hourly_rate_usd=gpu_hourly_rate_usd,
         )
+        norm_traj, traj_changed = _try_normalize_trajectory_file_cli(traj_path)
         normalized_by_name[tdir.name] = norm_payload
-        any_changed = any_changed or changed
+        normalized_traj_by_name[tdir.name] = norm_traj
+        any_changed = any_changed or changed or traj_changed
         if not res_path.is_file() or traj_path is None:
             incomplete_dirs.append((tdir, task_hint, norm_payload))
         else:
@@ -832,7 +1069,10 @@ def _ingest_job_dir_cli_compat(
                     shutil.copy2(meta_src, staged_job_dir / meta_name)
             for tdir in trial_dirs:
                 _stage_trial_dir(
-                    tdir, staged_job_dir / tdir.name, normalized_by_name.get(tdir.name)
+                    tdir,
+                    staged_job_dir / tdir.name,
+                    normalized_by_name.get(tdir.name),
+                    normalized_traj_by_name.get(tdir.name),
                 )
             count = store.ingest_job_dir(
                 staged_job_dir,
@@ -850,10 +1090,11 @@ def _ingest_job_dir_cli_compat(
     ingested_count = 0
     skipped_incomplete = 0
     for tdir, task_hint, norm_payload in incomplete_dirs:
-        if norm_payload is not None:
+        norm_traj = normalized_traj_by_name.get(tdir.name)
+        if norm_payload is not None or norm_traj is not None:
             with tempfile.TemporaryDirectory() as tmp_dir:
                 staged_dir = Path(tmp_dir) / tdir.name
-                _stage_trial_dir(tdir, staged_dir, norm_payload)
+                _stage_trial_dir(tdir, staged_dir, norm_payload, norm_traj)
                 res = store.ingest_trial_dir(
                     run_id,
                     task_hint,
@@ -876,11 +1117,12 @@ def _ingest_job_dir_cli_compat(
 
     for tdir in complete_dirs:
         norm_payload = normalized_by_name.get(tdir.name)
+        norm_traj = normalized_traj_by_name.get(tdir.name)
         _, _, _, task_hint, _ = _read_result_for_compat(tdir / "result.json")
-        if norm_payload is not None:
+        if norm_payload is not None or norm_traj is not None:
             with tempfile.TemporaryDirectory() as tmp_dir:
                 staged_dir = Path(tmp_dir) / tdir.name
-                _stage_trial_dir(tdir, staged_dir, norm_payload)
+                _stage_trial_dir(tdir, staged_dir, norm_payload, norm_traj)
                 stored = store.ingest_trial_dir(
                     run_id,
                     task_hint,
@@ -957,7 +1199,7 @@ def _compute_run_fingerprints_with_trajectories(
             traj_path = traj_by_key.get(f"task:{trial.task_id}")
         trajectory: ATIFTrajectory | None = None
         if traj_path is not None and traj_path.is_file():
-            trajectory = load_atif_trajectory(traj_path)
+            trajectory = _load_atif_trajectory_cli_compat(traj_path)
 
         fp = compute_trial_fingerprint(
             trial,
@@ -1252,6 +1494,14 @@ def gate(
             help="Whether ATIF prompt_tokens includes cached_tokens (Harbor 0.26.0 = True)",
         ),
     ] = True,
+    gpu_hourly_rate: Annotated[
+        float | None,
+        typer.Option(
+            "--gpu-hourly-rate",
+            help="Optional local GPU rental rate (USD/hour, e.g. 1.39 for RTX 5090) "
+            "used to derive cost_usd from wall-clock execution when provider cost is absent",
+        ),
+    ] = None,
 ) -> None:
     """Execute the anytime-valid Dual-Anchor statistical gate & 6-axis behavioral audit."""
     # Step 1: Validate CLI guardrails and configuration inputs upfront.
@@ -1276,6 +1526,15 @@ def gate(
             raise GateConfigError(f"--threshold must be a finite float > 1.0, got {threshold!r}")
         if min_pairs is not None and min_pairs < 1:
             raise GateConfigError(f"--min-pairs must be >= 1, got {min_pairs!r}")
+        if gpu_hourly_rate is not None and (
+            not math.isfinite(gpu_hourly_rate) or gpu_hourly_rate < 0.0
+        ):
+            raise GateConfigError(
+                f"--gpu-hourly-rate must be a finite float >= 0.0, got {gpu_hourly_rate!r}"
+            )
+        eff_gpu_rate = (
+            gpu_hourly_rate if gpu_hourly_rate is not None and gpu_hourly_rate > 0.0 else None
+        )
 
         constraints_cfg = load_constraints(constraints) if constraints is not None else None
         lock_diff = _load_lock_diff_json(diff) if diff is not None else None
@@ -1580,7 +1839,7 @@ def gate(
                 else _resolve_default_job_run_id(base_dir, "baseline", resolved_gate_run_id)
             )
             _, base_traj_map, _ = _ingest_job_dir_cli_compat(
-                store, base_dir, run_id=eff_base_run_id
+                store, base_dir, run_id=eff_base_run_id, gpu_hourly_rate_usd=eff_gpu_rate
             )
             base_fps = _compute_run_fingerprints_with_trajectories(
                 store,
@@ -1627,7 +1886,7 @@ def gate(
                         f"Baseline and candidate run_id cannot be the same ({eff_cand_run_id!r})"
                     )
             _, cand_traj_map, skipped_cand_incomplete = _ingest_job_dir_cli_compat(
-                store, cand_dir, run_id=eff_cand_run_id
+                store, cand_dir, run_id=eff_cand_run_id, gpu_hourly_rate_usd=eff_gpu_rate
             )
             cand_fps = _compute_run_fingerprints_with_trajectories(
                 store,
@@ -1681,7 +1940,11 @@ def gate(
                         f"({eff_anchor_run_id!r})"
                     )
             _, anc_traj_map, _ = _ingest_job_dir_cli_compat(
-                store, anc_dir, run_id=eff_anchor_run_id, anchor_tag="anchor"
+                store,
+                anc_dir,
+                run_id=eff_anchor_run_id,
+                anchor_tag="anchor",
+                gpu_hourly_rate_usd=eff_gpu_rate,
             )
             anchor_fps = _compute_run_fingerprints_with_trajectories(
                 store,
@@ -2854,6 +3117,22 @@ def _reconstruct_report_from_duckdb(
     else:
         exit_code = int(ExitCode.OK)
 
+    # Pair baseline and candidate fingerprints on the exact evaluated task subset so
+    # early-stopped runs never compare N_evaluated candidate tasks against all N_total
+    # baseline tasks.
+    evaluated_task_subset = set(reconstructed_pi_order)
+    paired_cand_fps = (
+        [fp for fp in cand_fps if fp.task_id in evaluated_task_subset]
+        if evaluated_task_subset and any(fp.task_id in evaluated_task_subset for fp in cand_fps)
+        else cand_fps
+    )
+    paired_cand_tids = {fp.task_id for fp in paired_cand_fps}
+    paired_base_fps = (
+        [fp for fp in base_fps if fp.task_id in paired_cand_tids]
+        if paired_cand_tids and any(fp.task_id in paired_cand_tids for fp in base_fps)
+        else base_fps
+    )
+
     return build_gate_report_payload(
         gate_run_id=resolved_gate_id,
         candidate_run_id=cand_run_id,
@@ -2875,8 +3154,8 @@ def _reconstruct_report_from_duckdb(
         violated_rule_ids=violated_rules,
         infra_error=infra_err,
         pi_order=reconstructed_pi_order,
-        baseline_fps=base_fps,
-        candidate_fps=cand_fps,
+        baseline_fps=paired_base_fps,
+        candidate_fps=paired_cand_fps,
         lock_diff=lock_diff,
         traces=traces,
     )
@@ -3011,6 +3290,26 @@ def report(
                     TrialFingerprint.from_db_record(r)
                     for r in store.list_fingerprints(payload.candidate_run_id)
                 ]
+                sidecar_pi_order = (
+                    payload.pi_order[: payload.evaluated_tasks]
+                    if (
+                        payload.evaluated_tasks > 0
+                        and len(payload.pi_order) > payload.evaluated_tasks
+                    )
+                    else payload.pi_order
+                )
+                sidecar_pi_set = set(sidecar_pi_order)
+                paired_cand_fps = (
+                    [fp for fp in cand_fps if fp.task_id in sidecar_pi_set]
+                    if sidecar_pi_set and any(fp.task_id in sidecar_pi_set for fp in cand_fps)
+                    else cand_fps
+                )
+                paired_cand_tids = {fp.task_id for fp in paired_cand_fps}
+                paired_base_fps = (
+                    [fp for fp in base_fps if fp.task_id in paired_cand_tids]
+                    if paired_cand_tids and any(fp.task_id in paired_cand_tids for fp in base_fps)
+                    else base_fps
+                )
                 payload = build_gate_report_payload(
                     gate_run_id=payload.gate_run_id,
                     candidate_run_id=payload.candidate_run_id,
@@ -3044,8 +3343,8 @@ def report(
                     max_e_dual=payload.max_e_dual,
                     p_value_bound=payload.p_value_bound,
                     pi_order=payload.pi_order,
-                    baseline_fps=base_fps,
-                    candidate_fps=cand_fps,
+                    baseline_fps=paired_base_fps,
+                    candidate_fps=paired_cand_fps,
                     lock_diff=lock_diff,
                     baseline_dir=payload.baseline_dir,
                     candidate_dir=payload.candidate_dir,
@@ -3107,6 +3406,470 @@ def report(
                 _payload_to_radar_snapshot(payload),
                 ascii_only=not _can_encode(console.encoding, "█░—"),
             )
+        )
+
+
+def _reject_non_finite_dashboard_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant is not allowed: {token!r}")
+
+
+def _load_traces_and_diffs_from_duckdb(
+    db_path: Path,
+    payload: GateReportPayload,
+) -> tuple[list[dict[str, Any]] | None, list[TaskExecutionDiff]]:
+    """Load persisted e-process traces and per-task execution diffs from ``db_path``."""
+    if not db_path.is_file():
+        return None, []
+    store: DuckDBTrajectoryStore | None = None
+    try:
+        store = DuckDBTrajectoryStore(db_path)
+        traces = store.list_eprocess_traces(payload.gate_run_id)
+        diffs = load_task_diffs_from_store(store, payload)
+        return (traces if traces else None), diffs
+    except Exception:
+        return None, []
+    finally:
+        if store is not None:
+            store.close()
+
+
+_DiscoveredRun = tuple[
+    str,
+    GateReportPayload,
+    list[dict[str, Any]] | None,
+    list[TaskExecutionDiff],
+]
+
+
+def _discover_duckdb_gate_runs(
+    db_path: Path,
+    *,
+    seen_gate_ids: set[str],
+) -> list[_DiscoveredRun]:
+    """Discover and reconstruct all gate runs stored inside a single DuckDB file."""
+    discovered: list[_DiscoveredRun] = []
+    store: DuckDBTrajectoryStore | None = None
+    try:
+        store = DuckDBTrajectoryStore(db_path)
+        gate_ids = store.list_gate_run_ids()
+        for gid in gate_ids:
+            if gid in seen_gate_ids:
+                continue
+            sidecar = _sidecar_path(db_path, gid)
+            payload: GateReportPayload | None = None
+            if sidecar.is_file():
+                try:
+                    raw_text = sidecar.read_text(encoding="utf-8")
+                    json.loads(raw_text, parse_constant=_reject_non_finite_dashboard_json)
+                    payload = GateReportPayload.model_validate_json(raw_text)
+                except (OSError, ValueError, ValidationError):
+                    payload = None
+            if payload is None:
+                try:
+                    payload = _reconstruct_report_from_duckdb(
+                        store,
+                        target_id=gid,
+                        baseline_run_id_opt=None,
+                        anchor_run_id_opt=None,
+                        lock_diff=None,
+                    )
+                except (KeelCIError, ValueError, ValidationError):
+                    continue
+            traces = store.list_eprocess_traces(payload.gate_run_id)
+            try:
+                diffs = load_task_diffs_from_store(store, payload)
+            except Exception:
+                diffs = []
+            seen_gate_ids.add(gid)
+            seen_gate_ids.add(payload.gate_run_id)
+            discovered.append((gid, payload, traces if traces else None, diffs))
+    finally:
+        if store is not None:
+            store.close()
+    return discovered
+
+
+def _discover_dashboard_runs(
+    *,
+    db_path: Path | None,
+    reports_dir: Path | None,
+) -> list[_DiscoveredRun]:
+    """Discover gate runs from ``--dir`` (JSON + DuckDB) and/or ``--db-path``."""
+    discovered: list[_DiscoveredRun] = []
+    seen_gate_ids: set[str] = set()
+
+    if reports_dir is not None:
+        if not reports_dir.is_dir():
+            raise GateConfigError(f"Reports directory not found: {reports_dir}")
+
+        covered_dbs: set[Path] = set()
+        for report_file in sorted(reports_dir.glob("*_report.json")):
+            stem = report_file.name[: -len("_report.json")]
+            if not stem:
+                continue
+            raw_text = report_file.read_text(encoding="utf-8")
+            json.loads(raw_text, parse_constant=_reject_non_finite_dashboard_json)
+            payload = GateReportPayload.model_validate_json(raw_text)
+            sibling_db = reports_dir / f"{stem}.duckdb"
+            traces, diffs = _load_traces_and_diffs_from_duckdb(sibling_db, payload)
+            if sibling_db.is_file():
+                covered_dbs.add(sibling_db.resolve())
+            seen_gate_ids.add(payload.gate_run_id)
+            discovered.append((stem, payload, traces, diffs))
+
+        for db_file in sorted(reports_dir.glob("*.duckdb")):
+            resolved_db = db_file.resolve()
+            if resolved_db in covered_dbs:
+                continue
+            try:
+                db_runs = _discover_duckdb_gate_runs(db_file, seen_gate_ids=seen_gate_ids)
+            except Exception:
+                continue
+            for gid, payload, traces, diffs in db_runs:
+                run_name = db_file.stem if len(db_runs) == 1 else gid
+                discovered.append((run_name, payload, traces, diffs))
+
+    if db_path is not None:
+        if not db_path.is_file():
+            raise GateConfigError(f"DuckDB store not found at {db_path}")
+        try:
+            discovered.extend(_discover_duckdb_gate_runs(db_path, seen_gate_ids=seen_gate_ids))
+        except KeelCIError:
+            raise
+        except Exception as exc:
+            raise GateConfigError(f"Failed to read DuckDB store {db_path}: {exc}") from exc
+
+    return discovered
+
+
+def _build_dashboard_entries(
+    discovered: Sequence[_DiscoveredRun],
+    *,
+    suite_manifest: SuiteManifest | None,
+) -> list[SuiteDashboardEntry]:
+    """Convert discovered runs into ordered ``SuiteDashboardEntry`` objects."""
+    if suite_manifest is None:
+        return [
+            build_dashboard_entry(payload, name=run_name, traces=traces, task_diffs=diffs)
+            for run_name, payload, traces, diffs in discovered
+        ]
+
+    scenario_by_name: dict[str, SuiteManifestScenario] = {
+        sc.name: sc for sc in suite_manifest.scenarios
+    }
+    matched_by_scenario: dict[str, SuiteDashboardEntry] = {}
+    extras: list[SuiteDashboardEntry] = []
+
+    for run_name, payload, traces, diffs in discovered:
+        scenario = scenario_by_name.get(run_name) or scenario_by_name.get(payload.gate_run_id)
+        if scenario is not None and scenario.name not in matched_by_scenario:
+            matched_by_scenario[scenario.name] = build_dashboard_entry(
+                payload,
+                name=scenario.name,
+                traces=traces,
+                task_diffs=diffs,
+                scenario=scenario,
+            )
+        else:
+            extras.append(
+                build_dashboard_entry(payload, name=run_name, traces=traces, task_diffs=diffs)
+            )
+
+    ordered = [
+        matched_by_scenario[sc.name]
+        for sc in suite_manifest.scenarios
+        if sc.name in matched_by_scenario
+    ]
+    ordered.extend(extras)
+    return ordered
+
+
+def _is_wsl_environment() -> bool:
+    """Return True when running inside Windows Subsystem for Linux (WSL)."""
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    return "microsoft" in platform.release().lower()
+
+
+def _should_auto_open_browser(open_browser: bool | None, *, as_json: bool) -> bool:
+    """Decide whether ``keelci dashboard`` should launch the local browser."""
+    if open_browser is not None:
+        return open_browser
+    if as_json:
+        return False
+    if os.environ.get("CI"):
+        return False
+    return bool(sys.stdout.isatty())
+
+
+def _build_dashboard_terminal_table(
+    entries: Sequence[SuiteDashboardEntry],
+    *,
+    title: str,
+) -> Table:
+    """Build a concise Rich terminal summary table for ``keelci dashboard``."""
+    table = Table(title=escape(title), show_lines=False, header_style="bold cyan")
+    table.add_column("Pull Request", style="bold", overflow="fold")
+    table.add_column("Verdict", no_wrap=True)
+    table.add_column("Accuracy", justify="right", no_wrap=True)
+    table.add_column("Cost/Task", justify="right", no_wrap=True)
+    table.add_column("Tasks Run", justify="right", no_wrap=True)
+    table.add_column("Saved", justify="right", no_wrap=True)
+
+    for entry in entries:
+        payload = entry.payload
+        state = derive_run_state(payload)
+        cause_short, _ = derive_plain_cause(
+            payload, d_rew=entry.delta_reward, d_cost=entry.delta_cost_usd
+        )
+        if state == "passed":
+            verdict_txt = f"[green]{escape(cause_short)}[/green]"
+        elif state == "error":
+            verdict_txt = f"[yellow]{escape(cause_short)}[/yellow]"
+        else:
+            verdict_txt = f"[red]{escape(cause_short)}[/red]"
+
+        if entry.delta_reward is None:
+            acc_txt = "[dim]n/a[/dim]"
+        elif entry.delta_reward > 0.005:
+            acc_txt = f"[green]{entry.delta_reward * 100:+.1f}%[/green]"
+        elif entry.delta_reward < -0.005:
+            acc_txt = f"[red]{entry.delta_reward * 100:+.1f}%[/red]"
+        else:
+            acc_txt = f"{entry.delta_reward * 100:+.1f}%"
+
+        if entry.delta_cost_usd is None:
+            cost_txt = "[dim]n/a[/dim]"
+        elif entry.delta_cost_usd < -0.0005:
+            cost_txt = f"[green]{_fmt_signed_usd(entry.delta_cost_usd)}[/green]"
+        elif entry.delta_cost_usd > 0.0005:
+            cost_txt = f"[red]{_fmt_signed_usd(entry.delta_cost_usd)}[/red]"
+        else:
+            cost_txt = _fmt_signed_usd(entry.delta_cost_usd)
+
+        tasks_txt = f"{payload.evaluated_tasks}/{payload.total_tasks}"
+        saved_txt = (
+            f"[green]{payload.compute_savings_pct:.1f}%[/green]"
+            if payload.compute_savings_pct > 0.0
+            else "0.0%"
+        )
+        table.add_row(
+            escape(entry.label),
+            verdict_txt,
+            acc_txt,
+            cost_txt,
+            tasks_txt,
+            saved_txt,
+        )
+
+    return table
+
+
+def _open_in_browser(html_path: Path) -> bool:
+    """Open ``html_path`` in the user's default browser (WSL2, Windows, macOS, Linux)."""
+    resolved = html_path.resolve()
+    try:
+        if _is_wsl_environment():
+            wslview = shutil.which("wslview")
+            if wslview:
+                subprocess.Popen(
+                    [wslview, str(resolved)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return True
+            wslpath = shutil.which("wslpath")
+            if wslpath:
+                conv = subprocess.run(
+                    [wslpath, "-w", str(resolved)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
+                win_path = conv.stdout.strip()
+                if conv.returncode == 0 and win_path:
+                    rundll = shutil.which("rundll32.exe")
+                    if rundll:
+                        subprocess.Popen(
+                            [rundll, "url.dll,FileProtocolHandler", win_path],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        return True
+                    explorer = shutil.which("explorer.exe")
+                    if explorer:
+                        subprocess.Popen(
+                            [explorer, win_path],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        return True
+            return False
+        return bool(webbrowser.open(resolved.as_uri()))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
+@app.command("dashboard")
+def dashboard(
+    db_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--db-path",
+            help="DuckDB trajectory store containing one or more gate runs",
+        ),
+    ] = None,
+    reports_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--dir",
+            help="Directory containing *_report.json and/or *.duckdb gate artifacts",
+        ),
+    ] = None,
+    html: Annotated[
+        Path | None,
+        typer.Option(
+            "--html",
+            help=(
+                "Write unified multi-PR interactive offline HTML5/SVG dashboard to path "
+                "(auto-defaults inside --dir or beside --db-path when omitted)"
+            ),
+        ),
+    ] = None,
+    manifest: Annotated[
+        Path | None,
+        typer.Option(
+            "--manifest",
+            help="Optional YAML suite manifest for benchmark Recall/FPR classification",
+        ),
+    ] = None,
+    baseline_result: Annotated[
+        Path | None,
+        typer.Option(
+            "--baseline-result",
+            help="Optional Harbor baseline result.json for baseline reward KPI",
+        ),
+    ] = None,
+    title: Annotated[
+        str | None,
+        typer.Option("--title", help="Custom title for the unified HTML dashboard"),
+    ] = None,
+    open_browser: Annotated[
+        bool | None,
+        typer.Option(
+            "--open/--no-open",
+            help=(
+                "Open generated HTML dashboard in your default browser "
+                "(auto-opens in interactive terminals unless --no-open or --json)"
+            ),
+        ),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON summary of discovered runs"),
+    ] = False,
+) -> None:
+    """Build and optionally open a unified multi-PR interactive offline HTML dashboard."""
+    try:
+        resolved_db = db_path
+        if resolved_db is None and reports_dir is None:
+            if DEFAULT_DB_PATH.is_file():
+                resolved_db = DEFAULT_DB_PATH
+            else:
+                raise GateConfigError(
+                    "Provide --db-path or --dir to discover gate runs for the dashboard."
+                )
+
+        suite_manifest = load_suite_manifest(manifest) if manifest is not None else None
+        discovered = _discover_dashboard_runs(db_path=resolved_db, reports_dir=reports_dir)
+        entries = _build_dashboard_entries(discovered, suite_manifest=suite_manifest)
+        baseline_mean, baseline_trials = extract_baseline_result_stats(baseline_result)
+
+        resolved_title = (
+            title.strip()
+            if isinstance(title, str) and title.strip()
+            else (
+                suite_manifest.title
+                if suite_manifest is not None
+                else "KeelCI Multi-PR Evaluation Dashboard"
+            )
+        )
+
+        resolved_html = html
+        if resolved_html is None and (not as_json or open_browser is True):
+            if reports_dir is not None:
+                resolved_html = reports_dir / "keelci_dashboard.html"
+            elif resolved_db is not None:
+                resolved_html = resolved_db.parent / f"{resolved_db.stem}_dashboard.html"
+
+        if resolved_html is not None:
+            html_doc = render_suite_html_dashboard(
+                entries,
+                title=resolved_title,
+                baseline_mean_reward=baseline_mean,
+                baseline_trials=baseline_trials,
+            )
+            resolved_html.parent.mkdir(parents=True, exist_ok=True)
+            resolved_html.write_text(html_doc, encoding="utf-8")
+    except (OSError, KeelCIError, SuiteManifestError, ValueError, ValidationError) as exc:
+        err_console.print(build_exit2_panel(exc, context="dashboard", prefix="Dashboard error:"))
+        raise typer.Exit(code=int(ExitCode.USAGE_CONFIG)) from exc
+
+    opened = False
+    if resolved_html is not None and _should_auto_open_browser(open_browser, as_json=as_json):
+        opened = _open_in_browser(resolved_html)
+
+    effective_manifest_mode = any(
+        e.classification is not None or e.expected is not None for e in entries
+    )
+    summary_payload: dict[str, Any] = {
+        "title": resolved_title,
+        "mode": "manifest" if effective_manifest_mode else "ci",
+        "runs_count": len(entries),
+        "baseline_mean_reward": baseline_mean,
+        "baseline_trials": baseline_trials,
+        "html_path": str(resolved_html) if resolved_html is not None else None,
+        "opened_in_browser": opened,
+        "runs": [
+            {
+                "name": entry.name,
+                "label": entry.label,
+                "gate_run_id": entry.payload.gate_run_id,
+                "exit_code": entry.payload.exit_code,
+                "state": derive_run_state(entry.payload),
+                "classification": entry.classification,
+                "evaluated_tasks": entry.payload.evaluated_tasks,
+                "total_tasks": entry.payload.total_tasks,
+                "cancelled_tasks": entry.payload.cancelled_tasks,
+                "compute_savings_pct": entry.payload.compute_savings_pct,
+                "final_e_dual": entry.payload.final_e_dual,
+                "max_e_dual": entry.payload.max_e_dual,
+                "p_value_bound": entry.payload.p_value_bound,
+                "delta_reward": entry.delta_reward,
+                "delta_cost_usd": entry.delta_cost_usd,
+                "estimated_usd_saved": entry.estimated_usd_saved,
+            }
+            for entry in entries
+        ],
+    }
+
+    if as_json:
+        typer.echo(json.dumps(summary_payload, indent=2, allow_nan=False))
+    else:
+        if entries:
+            console.print(_build_dashboard_terminal_table(entries, title=resolved_title))
+        n_passed = sum(1 for e in entries if derive_run_state(e.payload) == "passed")
+        n_blocked = sum(
+            1 for e in entries if derive_run_state(e.payload) in ("blocked", "hard_boundary")
+        )
+        n_err = sum(1 for e in entries if derive_run_state(e.payload) == "error")
+        out_note = f" -> {resolved_html}" if resolved_html is not None else ""
+        browser_note = " (opened in browser)" if opened else ""
+        console.print(
+            f"[bold]KeelCI Dashboard:[/bold] {len(entries)} runs "
+            f"(passed={n_passed}, blocked={n_blocked}, errors={n_err})"
+            f"{escape(out_note)}{browser_note}"
         )
 
 

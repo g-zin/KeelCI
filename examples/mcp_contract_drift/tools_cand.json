@@ -1,0 +1,21 @@
+[
+  {
+    "name": "mcp://repo-search/query_symbols",
+    "transport": "mcp-stdio",
+    "description": "Query repository symbols and return timestamps in local time.",
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false
+    },
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "symbol": {
+          "type": "string",
+          "description": "Symbol name to search"
+        }
+      },
+      "required": ["symbol"]
+    }
+  }
+]

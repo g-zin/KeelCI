@@ -523,3 +523,95 @@ def test_stdio_mcp_probe_runner_stream_limit_value_error_maps_to_probe_execution
     )
     with pytest.raises(ProbeExecutionError, match="Stdio MCP stream error"):
         asyncio.run(runner.call_tool(tool, tool.probes[0]))
+
+
+@pytest.mark.parametrize("wait_raises_on_cleanup", [False, True])
+def test_stdio_mcp_probe_runner_ignores_process_lookup_error_on_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    wait_raises_on_cleanup: bool,
+) -> None:
+    tool = _make_tool("t1", probes=[ToolProbeSpec(id="p1", mode="read_only_sandbox")])
+
+    class _FakeStdout:
+        def __init__(self) -> None:
+            self._queue: asyncio.Queue[bytes] = asyncio.Queue()
+
+        def push_json(self, payload: dict[str, Any]) -> None:
+            self._queue.put_nowait((json.dumps(payload) + "\n").encode("utf-8"))
+
+        async def readline(self) -> bytes:
+            return await self._queue.get()
+
+    class _FakeStderr:
+        async def read(self) -> bytes:
+            return b""
+
+    class _FakeStdin:
+        def __init__(self, stdout: _FakeStdout) -> None:
+            self._stdout = stdout
+            self._closed = False
+
+        def is_closing(self) -> bool:
+            return self._closed
+
+        def close(self) -> None:
+            self._closed = True
+
+        def write(self, data: bytes) -> None:
+            msg = json.loads(data.decode("utf-8"))
+            method = msg.get("method")
+            if method == "initialize":
+                self._stdout.push_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {"protocolVersion": "2025-06-18"},
+                    }
+                )
+            elif method == "tools/call":
+                self._stdout.push_json(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": msg["id"],
+                        "result": {"isError": False, "structuredContent": {"ok": True}},
+                    }
+                )
+
+        async def drain(self) -> None:
+            return None
+
+    class _RaceProc:
+        def __init__(self) -> None:
+            self.stdout = _FakeStdout()
+            self.stderr = _FakeStderr()
+            self.stdin = _FakeStdin(self.stdout)
+            self.returncode: int | None = None
+            self.wait_calls = 0
+            self.kill_calls = 0
+
+        async def wait(self) -> int:
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                await asyncio.sleep(5.0)
+                return 0
+            if wait_raises_on_cleanup:
+                raise ProcessLookupError("process already exited")
+            self.returncode = 0
+            return 0
+
+        def kill(self) -> None:
+            self.kill_calls += 1
+            raise ProcessLookupError("process already exited")
+
+    race_proc = _RaceProc()
+
+    async def _fake_create_subprocess_exec(*_args: Any, **_kwargs: Any) -> _RaceProc:
+        return race_proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_create_subprocess_exec)
+    runner = StdioMCPProbeRunner(["fake-mcp"], timeout_s=2.0)
+    result = asyncio.run(runner.call_tool(tool, tool.probes[0]))
+    assert result == {"isError": False, "structuredContent": {"ok": True}}
+    assert race_proc.kill_calls == 1
+    assert race_proc.wait_calls == 2
+    assert race_proc.stdin.is_closing() is True

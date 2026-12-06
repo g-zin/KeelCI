@@ -1,0 +1,10 @@
+{
+  "title": "Order",
+  "type": "object",
+  "description": "Sample order schema",
+  "required": ["amount", "id", "amount"],
+  "properties": {
+    "id": {"type": "string", "$comment": "Primary ID"},
+    "amount": {"type": "number", "minimum": -0.0}
+  }
+}

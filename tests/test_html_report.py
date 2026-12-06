@@ -282,3 +282,55 @@ def test_html_dashboard_escapes_xss_payloads_and_rejects_non_finite() -> None:
     for bad in bad_traces:
         with pytest.raises(ValueError):
             render_html_dashboard(clean_payload, traces=bad)
+
+
+def test_html_dashboard_normalizes_zero_based_traces_and_anchors_cancelled_zone() -> None:
+    """0-based traces shift to 1..k, 1-based stay 1..k, and cancelled zone starts at evaluated."""
+    import re
+
+    from keelci.cli.html_report import _normalize_trace_points, _render_ons_wealth_svg
+
+    payload = GateReportPayload(
+        gate_run_id="gate-zero-based",
+        candidate_run_id="cand-zb",
+        exit_code=int(ExitCode.DRIFT_DETECTED),
+        verdict="DRIFT_DETECTED",
+        evaluated_tasks=3,
+        total_tasks=10,
+        cancelled_tasks=7,
+        compute_savings_pct=70.0,
+        stopped_early=True,
+        stop_pair_idx=2,
+        final_e_dual=24.0,
+        max_e_dual=24.0,
+        threshold=20.0,
+    )
+
+    zero_based = [
+        {"pair_idx": 0, "e_dual": 2.0, "e_comp_main": 2.0},
+        {"pair_idx": 1, "e_dual": 8.0, "e_comp_main": 8.0},
+        {"pair_idx": 2, "e_dual": 24.0, "e_comp_main": 24.0},
+    ]
+    one_based = [
+        {"pair_idx": 1, "e_dual": 2.0, "e_comp_main": 2.0},
+        {"pair_idx": 2, "e_dual": 8.0, "e_comp_main": 8.0},
+        {"pair_idx": 3, "e_dual": 24.0, "e_comp_main": 24.0},
+    ]
+
+    norm_zero = _normalize_trace_points(payload, zero_based)
+    norm_one = _normalize_trace_points(payload, one_based)
+    assert [pt["pair_idx"] for pt in norm_zero] == [0.0, 1.0, 2.0, 3.0]
+    assert norm_zero == norm_one
+
+    html_doc = render_html_dashboard(payload, traces=zero_based)
+    # Extract last polyline x-coordinate and cancelled zone rect x-coordinate: they must match!
+    poly_match = re.search(r'<polyline[^>]*points="([^"]+)"', html_doc)
+    rect_match = re.search(r'<rect x="([0-9.]+)"[^>]*fill="url\(#cancelledHatch\)"', html_doc)
+    assert poly_match is not None
+    assert rect_match is not None
+    last_x = float(poly_match.group(1).strip().split()[-1].split(",")[0])
+    cancelled_x = float(rect_match.group(1))
+    assert cancelled_x == pytest.approx(last_x, abs=0.2)
+
+    svg_direct = _render_ons_wealth_svg(payload, norm_zero)
+    assert f'<rect x="{cancelled_x:.2f}"' in svg_direct

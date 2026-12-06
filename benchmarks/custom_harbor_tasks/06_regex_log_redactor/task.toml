@@ -1,0 +1,50 @@
+schema_version = "1.4"
+
+[task]
+name = "keelci/06_regex_log_redactor"
+version = "1.0.0"
+description = "Redact AWS keys, Bearer tokens, API keys, and emails while preserving JSON logs."
+
+[metadata]
+difficulty = "medium"
+category = "keelci-custom"
+base_image = "python:3.12-slim"
+tags = ["compaction", "mcp-stdio", "continuous-reward", "regex-pii"]
+
+[environment]
+os = "linux"
+cpus = 1
+memory_mb = 512
+storage_mb = 1024
+gpus = 0
+network_mode = "no-network"
+allowed_hosts = []
+
+[[environment.mcp_servers]]
+name = "pii-policy"
+transport = "stdio"
+command = "python3"
+args = ["/opt/mcp/mcp_sidecar.py"]
+
+[[metadata.steps]]
+step = 1
+name = "discover-contract"
+instruction = "Inspect /workspace/redactor.py, /workspace/sample.log, and query pii-policy."
+
+[[metadata.steps]]
+step = 2
+name = "compaction-checkpoint"
+compaction_checkpoint = true
+instruction = "Retain exact category keys (aws_key, bearer, api_key, email) and line preservation."
+
+[[metadata.steps]]
+step = 3
+name = "self-verify"
+instruction = "Verify masking for all 4 categories, JSON validity, and count accuracy."
+
+[agent]
+timeout_sec = 120
+
+[verifier]
+timeout_sec = 60
+environment_mode = "shared"

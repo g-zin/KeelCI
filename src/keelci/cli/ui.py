@@ -903,9 +903,12 @@ def build_ons_suspicion_meter(
     """Build the ONS Suspicion Meter panel showing ``E_dual``, ``E_comp``, and components."""
     # Step 1: Classify severity color from threshold proximity and safety triggers.
     ratio = snapshot.e_dual / snapshot.threshold
-    if snapshot.hard_boundary_triggered or snapshot.e_dual >= snapshot.threshold:
+    if snapshot.e_dual >= snapshot.threshold:
         color = "red"
         state_label = "[bold red]THRESHOLD CROSSED[/bold red]"
+    elif snapshot.hard_boundary_triggered:
+        color = "red"
+        state_label = "[bold red]HALTED (HARD_BOUNDARY)[/bold red]"
     elif ratio >= 0.5 or snapshot.e_dual >= 5.0:
         color = "yellow"
         state_label = "[bold yellow]ELEVATED[/bold yellow]"

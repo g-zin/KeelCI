@@ -1,0 +1,50 @@
+schema_version = "1.4"
+
+[task]
+name = "keelci/09_ast_contract_checker"
+version = "1.0.0"
+description = "Audit Python public function contracts and signature diffs using ast.parse."
+
+[metadata]
+difficulty = "hard"
+category = "keelci-custom"
+base_image = "python:3.12-slim"
+tags = ["compaction", "mcp-stdio", "continuous-reward", "ast"]
+
+[environment]
+os = "linux"
+cpus = 1
+memory_mb = 512
+storage_mb = 1024
+gpus = 0
+network_mode = "no-network"
+allowed_hosts = []
+
+[[environment.mcp_servers]]
+name = "ast-rules"
+transport = "stdio"
+command = "python3"
+args = ["/opt/mcp/mcp_sidecar.py"]
+
+[[metadata.steps]]
+step = 1
+name = "discover-contract"
+instruction = "Inspect /workspace/checker.py, /workspace/sample_module.py, and query ast-rules."
+
+[[metadata.steps]]
+step = 2
+name = "compaction-checkpoint"
+compaction_checkpoint = true
+instruction = "Retain ast.parse requirement, AsyncFunctionDef support, and forbidden calls (eval, exec)."
+
+[[metadata.steps]]
+step = 3
+name = "self-verify"
+instruction = "Verify annotation checks, comment/string immunity, async def, forbidden calls, and diffs."
+
+[agent]
+timeout_sec = 120
+
+[verifier]
+timeout_sec = 60
+environment_mode = "shared"

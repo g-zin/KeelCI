@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import inspect
 import json
 import math
@@ -403,7 +404,8 @@ class StdioMCPProbeRunner:
                         raise ProbeExecutionError(
                             f"Expected JSON-RPC object from stdio server, got {type(msg).__name__}"
                         )
-                    if msg.get("id") == expected_id:
+                    msg_id = msg.get("id")
+                    if not isinstance(msg_id, bool) and msg_id == expected_id:
                         return msg
 
             await _send(
@@ -468,10 +470,20 @@ class StdioMCPProbeRunner:
                 proc.stdin.close()
             if proc.returncode is None:
                 try:
-                    await asyncio.wait_for(proc.wait(), timeout=0.5)
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
                 except TimeoutError:
-                    proc.kill()
-                    await proc.wait()
+                    if proc.returncode is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                    with contextlib.suppress(ProcessLookupError):
+                        await proc.wait()
+                except BaseException:
+                    if proc.returncode is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                    with contextlib.suppress(BaseException):
+                        await asyncio.wait_for(proc.wait(), timeout=0.5)
+                    raise
 
 
 class _WildcardToken:
@@ -616,6 +628,17 @@ def _resolve_invariant_target(
     return payload_vals
 
 
+def _ensure_finite_literal(value: Any, *, raw_rhs: str) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ProbeInvariantError(f"Non-finite float literal {raw_rhs!r} in probe invariant")
+    if isinstance(value, list):
+        for item in value:
+            _ensure_finite_literal(item, raw_rhs=raw_rhs)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _ensure_finite_literal(item, raw_rhs=raw_rhs)
+
+
 def _parse_literal(raw_rhs: str) -> Any:
     rhs = raw_rhs.strip()
     if not rhs:
@@ -628,10 +651,16 @@ def _parse_literal(raw_rhs: str) -> Any:
         return None
     if len(rhs) >= 2 and rhs[0] == "'" and rhs[-1] == "'":
         return rhs[1:-1]
+
+    def _reject_non_finite(const: str) -> Any:
+        raise ProbeInvariantError(f"Non-finite literal {const!r} in probe invariant")
+
     try:
-        return json.loads(rhs)
+        parsed = json.loads(rhs, parse_constant=_reject_non_finite)
     except json.JSONDecodeError as exc:
         raise ProbeInvariantError(f"Invalid literal {rhs!r} in probe invariant") from exc
+    _ensure_finite_literal(parsed, raw_rhs=rhs)
+    return parsed
 
 
 def _compare_values(actual: Any, op: str, expected: Any, *, invariant: str) -> bool:
@@ -704,7 +733,7 @@ def check_probe_invariants(response: Mapping[str, Any], invariants: Sequence[str
                     "Probe invariant 'ok' failed: response has isError=True"
                 )
             if isinstance(payload, Mapping) and "ok" in payload:
-                if payload["ok"] is not True and not bool(payload["ok"]):
+                if payload["ok"] is not True:
                     raise ProbeInvariantError(
                         f"Probe invariant 'ok' failed: payload['ok']={payload['ok']!r}"
                     )
@@ -713,7 +742,7 @@ def check_probe_invariants(response: Mapping[str, Any], invariants: Sequence[str
                     raise ProbeInvariantError("Probe invariant 'ok' failed: payload is False")
             else:
                 raise ProbeInvariantError(
-                    "Probe invariant 'ok' failed: payload has no truthy 'ok' field"
+                    "Probe invariant 'ok' failed: payload has no True 'ok' field"
                 )
             continue
 

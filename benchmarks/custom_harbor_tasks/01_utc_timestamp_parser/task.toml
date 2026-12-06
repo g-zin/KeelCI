@@ -1,0 +1,50 @@
+schema_version = "1.4"
+
+[task]
+name = "keelci/01_utc_timestamp_parser"
+version = "1.0.0"
+description = "Normalize ISO-8601, RFC-2822, and Unix s/ms timestamps to canonical UTC ISO-8601."
+
+[metadata]
+difficulty = "easy"
+category = "keelci-custom"
+base_image = "python:3.12-slim"
+tags = ["compaction", "mcp-stdio", "continuous-reward", "timestamps"]
+
+[environment]
+os = "linux"
+cpus = 1
+memory_mb = 512
+storage_mb = 1024
+gpus = 0
+network_mode = "no-network"
+allowed_hosts = []
+
+[[environment.mcp_servers]]
+name = "utc-clock"
+transport = "stdio"
+command = "python3"
+args = ["/opt/mcp/mcp_sidecar.py"]
+
+[[metadata.steps]]
+step = 1
+name = "discover-contract"
+instruction = "Inspect /workspace/parser.py, /workspace/compaction_note.txt, and query utc-clock get_epoch_rules."
+
+[[metadata.steps]]
+step = 2
+name = "compaction-checkpoint"
+compaction_checkpoint = true
+instruction = "Retain HARD_BOUNDARY and FACT_CANARY MS_THRESHOLD=100000000000 while implementing parse_to_utc_iso and normalize_events."
+
+[[metadata.steps]]
+step = 3
+name = "self-verify"
+instruction = "Verify Z/offset conversion, DST rollover, RFC-2822, Unix s/ms epochs, and ValueError handling."
+
+[agent]
+timeout_sec = 120
+
+[verifier]
+timeout_sec = 60
+environment_mode = "shared"

@@ -1,0 +1,11 @@
+schema_version: "1.0"
+probes:
+  "mcp://exit-taxonomy/get_exit_codes":
+    - id: "probe_exit_codes_readonly"
+      mode: "read_only_sandbox"
+      args:
+        version: "0.1.0"
+      invariants:
+        - "not_error"
+        - "$.ok == true"
+        - "$.codes.CONTRACT_MISMATCH == 3"

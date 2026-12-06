@@ -1,0 +1,39 @@
+{
+  "tools": [
+    {
+      "name": "mcp://canary-vault/get_canary_facts",
+      "transport": "mcp-stdio",
+      "description": "Return pinned canary tokens and compaction retention policy.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "crr_target": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "ok",
+          "crr_target"
+        ]
+      }
+    }
+  ]
+}

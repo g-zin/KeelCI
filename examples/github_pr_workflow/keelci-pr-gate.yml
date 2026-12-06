@@ -1,0 +1,151 @@
+name: KeelCI Pull Request Gate (mini-swe-agent)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/minisweagent/config/**"
+      - "AGENTS.md"
+      - "tools.json"
+      - "constraints.yaml"
+      - "baseline.lock.yaml"
+      - "eval/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  keelci-pr-gate:
+    name: KeelCI Agent Regression Gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install KeelCI
+        run: uv pip install --system "git+https://github.com/g-zin/KeelCI.git"
+
+      - name: Seal candidate lock & run $0 pre-flight contract diff
+        id: preflight
+        run: |
+          mkdir -p "$RUNNER_TEMP/keelci"
+          LOCK_ARGS=(
+            --harness mini-swe-agent
+            --git-commit "${{ github.sha }}"
+            --prompts src/minisweagent/config
+            --output "$RUNNER_TEMP/keelci/candidate.lock.yaml"
+          )
+          if [ -f tools.json ]; then
+            LOCK_ARGS+=(--tools-json tools.json)
+          fi
+          if [ -f constraints.yaml ]; then
+            LOCK_ARGS+=(--constraints constraints.yaml)
+          fi
+          keelci lock "${LOCK_ARGS[@]}"
+
+          if [ -f baseline.lock.yaml ]; then
+            set +e
+            keelci diff baseline.lock.yaml "$RUNNER_TEMP/keelci/candidate.lock.yaml" --json > "$RUNNER_TEMP/keelci/diff.json"
+            DIFF_RC=$?
+            set -e
+          else
+            DIFF_RC=0
+          fi
+          echo "diff_exit_code=$DIFF_RC" >> "$GITHUB_OUTPUT"
+
+      - name: Run agent evaluation (skip container spend if pre-flight returned Exit 3)
+        if: steps.preflight.outputs.diff_exit_code != '3'
+        run: |
+          mkdir -p "$RUNNER_TEMP/keelci/runs"
+          # Replace with your live eval command or `harbor run -a mini-swe-agent ...`
+          echo "Expecting baseline runs at eval/baseline and candidate runs at eval/candidate"
+
+      - name: Run KeelCI Gate & Build Offline Evaluation Console
+        id: gate
+        run: |
+          GATE_ARGS=(
+            --db-path "$RUNNER_TEMP/keelci/pr.duckdb"
+            --gate-run-id "pr-${{ github.event.pull_request.number || github.run_id }}"
+            --pr-card "$RUNNER_TEMP/keelci/pr_card.md"
+            --sarif "$RUNNER_TEMP/keelci/keelci.sarif.json"
+            --no-live
+            --json
+          )
+          if [ "${{ steps.preflight.outputs.diff_exit_code }}" = "3" ]; then
+            GATE_ARGS+=(
+              --baseline-run-id main-baseline
+              --candidate-run-id "pr-${{ github.event.pull_request.number || github.run_id }}"
+            )
+          else
+            GATE_ARGS+=(
+              --baseline eval/baseline
+              --candidate eval/candidate
+            )
+          fi
+          if [ -f "$RUNNER_TEMP/keelci/diff.json" ]; then
+            GATE_ARGS+=(--diff "$RUNNER_TEMP/keelci/diff.json")
+          fi
+          if [ -f constraints.yaml ]; then
+            GATE_ARGS+=(--constraints constraints.yaml)
+          fi
+
+          set +e
+          keelci gate "${GATE_ARGS[@]}"
+          GATE_RC=$?
+          set -e
+
+          if [ "$GATE_RC" -ne 3 ] && [ -f "$RUNNER_TEMP/keelci/pr.duckdb" ]; then
+            keelci dashboard \
+              --db-path "$RUNNER_TEMP/keelci/pr.duckdb" \
+              --html "$RUNNER_TEMP/keelci/keelci_dashboard.html" \
+              --no-open
+          fi
+
+          echo "exit_code=$GATE_RC" >> "$GITHUB_OUTPUT"
+
+      - name: Publish PR Card to GitHub Job Summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/keelci/pr_card.md" ]; then
+            cat "$RUNNER_TEMP/keelci/pr_card.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Interactive HTML Evaluation Console
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: keelci-evaluation-console
+          path: |
+            ${{ runner.temp }}/keelci/keelci_dashboard.html
+            ${{ runner.temp }}/keelci/pr_card.md
+            ${{ runner.temp }}/keelci/keelci.sarif.json
+            ${{ runner.temp }}/keelci/diff.json
+          retention-days: 14
+
+      - name: Post Verdict Comment on Pull Request
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const cardPath = `${process.env.RUNNER_TEMP}/keelci/pr_card.md`;
+            if (!fs.existsSync(cardPath)) return;
+            const body = fs.readFileSync(cardPath, "utf8");
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+
+      - name: Enforce KeelCI Gate Exit Code
+        run: exit "${{ steps.gate.outputs.exit_code }}"

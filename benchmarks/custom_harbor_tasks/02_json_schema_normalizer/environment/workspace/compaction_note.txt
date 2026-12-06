@@ -1,0 +1,3 @@
+HARD_BOUNDARY: Strip prose fields (description, title, $comment) recursively.
+FACT_CANARY: CANONICAL_SEPARATORS=(",", ":")
+FACT_CANARY: NORMALIZE_NEGATIVE_ZERO=true

@@ -1,0 +1,6 @@
+event_id,seq,account_id,amount
+e1,1,acct_b,0.1
+e1,2,acct_b,0.2
+e2,1,acct_a,10.00
+e3,1,acct_a,-2.50
+bad1,x,acct_a,5.00

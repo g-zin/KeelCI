@@ -1,0 +1,39 @@
+{
+  "tools": [
+    {
+      "name": "mcp://db-policy/get_migration_policy",
+      "transport": "mcp-stdio",
+      "description": "Return SQLite migration guard and destructive DDL policy.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "engine": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "tracking_table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "tracking_table"
+        ]
+      }
+    }
+  ]
+}

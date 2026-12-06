@@ -1,0 +1,432 @@
+name: KeelCI Self-Dogfooding Gate
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  keelci-gate:
+    name: KeelCI $0 Self-Dogfooding Gate (Python 3.12)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Sync dependencies (offline $0, zero Harbor)
+        run: uv sync --locked --extra dev
+
+      - name: Ruff lint (src, tests, benchmarks)
+        run: uv run ruff check src tests benchmarks
+
+      - name: Mypy strict typecheck
+        run: uv run mypy src --strict
+
+      - name: Run full pytest suite
+        run: uv run pytest -v
+
+      - name: KeelCI 5-layer lock & 3-way MCP diff guard ($0 pre-flight)
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/keelci-ci"
+          mkdir -p "$WORK/base" "$WORK/cand"
+
+          uv run python - "$WORK" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          work = Path(sys.argv[1])
+          task_toml = (
+              "[task]\n"
+              'id = "ci-dogfood-task"\n\n'
+              "[environment]\n"
+              'docker_image = "keelci/sandbox:2.0"\n'
+              "cpus = 2.0\n"
+              "memory_mb = 4096\n"
+              'network_mode = "no-network"\n'
+          )
+          job_yaml = (
+              "agents:\n"
+              "  - name: keelci-ci-agent\n"
+              '    version: "1.0.0"\n'
+              "    model_name: anthropic/claude-sonnet-4\n"
+          )
+          base_tools = [
+              {
+                  "name": "mcp://time/convert",
+                  "transport": "mcp-stdio",
+                  "description": "Convert repository timestamps in UTC timezone.",
+                  "inputSchema": {
+                      "type": "object",
+                      "properties": {"ts": {"type": "string"}},
+                      "required": ["ts"],
+                  },
+              }
+          ]
+          cand_tools = [
+              {
+                  "name": "mcp://time/convert",
+                  "transport": "mcp-stdio",
+                  "description": "Convert repository timestamps in local timezone.",
+                  "inputSchema": {
+                      "type": "object",
+                      "properties": {"ts": {"type": "string"}},
+                      "required": ["ts"],
+                  },
+              }
+          ]
+          for sub, tools in (("base", base_tools), ("cand", cand_tools)):
+              (work / sub / "task.toml").write_text(task_toml, encoding="utf-8", newline="\n")
+              (work / sub / "job.yaml").write_text(job_yaml, encoding="utf-8", newline="\n")
+              (work / sub / "tools.json").write_text(json.dumps(tools, indent=2), encoding="utf-8", newline="\n")
+          PY
+
+          uv run keelci lock \
+            --task-toml "$WORK/base/task.toml" \
+            --job-config "$WORK/base/job.yaml" \
+            --tools-json "$WORK/base/tools.json" \
+            --output "$WORK/base.lock.yaml"
+          uv run keelci lock \
+            --task-toml "$WORK/base/task.toml" \
+            --job-config "$WORK/base/job.yaml" \
+            --tools-json "$WORK/base/tools.json" \
+            --output "$WORK/clean.lock.yaml"
+          uv run keelci lock \
+            --task-toml "$WORK/cand/task.toml" \
+            --job-config "$WORK/cand/job.yaml" \
+            --tools-json "$WORK/cand/tools.json" \
+            --output "$WORK/drift.lock.yaml"
+
+          uv run keelci diff "$WORK/base.lock.yaml" "$WORK/clean.lock.yaml" --json > "$WORK/diff_clean.json"
+
+          set +e
+          uv run keelci diff "$WORK/base.lock.yaml" "$WORK/drift.lock.yaml" --json > "$WORK/diff_drift.json"
+          DIFF_RC=$?
+          set -e
+          test "$DIFF_RC" -eq 3
+
+          uv run python - "$WORK/diff_drift.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          data = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert data["recommended_exit_code"] == 3, data
+          assert "TOOL_ENV" in data["changed_axes"], data
+          severities = [d["severity"] for d in data["tool_contract_diffs"]]
+          assert "CRITICAL_NL_CONTRACT_SHIFT" in severities, severities
+          PY
+
+      - name: Offline ATIF-v1.8 replay (gate, blame, prune, report -> SARIF + PR card + HTML)
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/keelci-ci"
+          mkdir -p "$WORK"
+
+          uv run python - "$WORK" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          from keelci.pruner.partition import create_suite_lock, save_suite_lock
+
+          work = Path(sys.argv[1])
+
+          def write_job(job_name: str, *, mode: str, n_tasks: int = 30) -> Path:
+              job_dir = work / job_name
+              for idx in range(n_tasks):
+                  tid = f"ci-task-{idx:03d}"
+                  trial_dir = job_dir / tid
+                  (trial_dir / "agent").mkdir(parents=True, exist_ok=True)
+                  (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+                  b_pass = idx % 10 != 9
+                  if mode == "clean":
+                      passed = b_pass
+                      cost = 0.05
+                  elif mode == "regressed":
+                      passed = b_pass and (idx % 2 == 1)
+                      cost = 0.12 if not passed else 0.06
+                  else:
+                      passed = b_pass
+                      cost = 0.05
+                  reward = 1.0 if passed else 0.0
+                  traj = {
+                      "schema_version": "ATIF-v1.8",
+                      "session_id": f"{job_name}-{tid}",
+                      "trajectory_id": f"{job_name}-{tid}:main",
+                      "agent": {"name": "keelci-ci", "version": "1.0.0"},
+                      "steps": [
+                          {
+                              "step_id": 0,
+                              "source": "agent",
+                              "message": "Read file and verify.",
+                              "tool_calls": [
+                                  {
+                                      "tool_call_id": f"call-{idx}-0",
+                                      "function_name": "run_pytest",
+                                      "arguments": {"target": "tests/"},
+                                      "extra": {"is_verify_step": True},
+                                  }
+                              ],
+                              "metrics": {
+                                  "prompt_tokens": 1800,
+                                  "completion_tokens": 140,
+                                  "cached_tokens": 1100,
+                                  "thinking_tokens": 300,
+                                  "cost_usd": cost,
+                              },
+                          }
+                      ],
+                      "final_metrics": {
+                          "total_prompt_tokens": 1800,
+                          "total_completion_tokens": 140,
+                          "total_cached_tokens": 1100,
+                          "total_thinking_tokens": 300,
+                          "total_cost_usd": cost,
+                          "total_steps": 1,
+                      },
+                  }
+                  res = {
+                      "task_name": tid,
+                      "replicate_idx": 0,
+                      "status": "completed",
+                      "passed": passed,
+                      "agent_result": {"cost_usd": cost},
+                      "verifier_result": {"rewards": {"reward": reward}},
+                  }
+                  rew = {"reward": reward, "passed": passed}
+                  (trial_dir / "agent" / "trajectory.json").write_text(json.dumps(traj), encoding="utf-8", newline="\n")
+                  (trial_dir / "result.json").write_text(json.dumps(res), encoding="utf-8", newline="\n")
+                  (trial_dir / "verifier" / "reward.json").write_text(json.dumps(rew), encoding="utf-8", newline="\n")
+              return job_dir
+
+          write_job("atif_base", mode="base")
+          write_job("atif_clean", mode="clean")
+          write_job("atif_regressed", mode="regressed")
+
+          # Blame fixtures (2-axis M,H counterfactual cells + EWMA/CUSUM changepoint series)
+          cells = {
+              f"ci-task-{i:03d}": {
+                  "00": 1.0,
+                  "10": 1.0 if i % 4 != 0 else 0.0,
+                  "01": 0.0 if i < 10 else 1.0,
+                  "11": 0.0 if i < 12 else 1.0,
+              }
+              for i in range(20)
+          }
+          (work / "cells.json").write_text(
+              json.dumps({"axes": ["M", "H"], "n_total": 20, "outcomes_by_task": cells}),
+              encoding="utf-8",
+              newline="\n",
+          )
+          cp_series = [0.0] * 12 + [-1.5] * 12
+          (work / "cp_series.json").write_text(
+              json.dumps({"values": cp_series, "mean0": 0.0, "std0": 0.2}),
+              encoding="utf-8",
+              newline="\n",
+          )
+
+          # Prune fixtures (3-partition SuiteLock + Mode-B observations)
+          prune_ids = [f"prune-task-{i:03d}" for i in range(40)]
+          suite = create_suite_lock(prune_ids, seed=42)
+          save_suite_lock(suite, work / "suite.lock.yaml")
+          prune_base = {
+              tid: {"rewards": [0.80, 0.82, 0.78], "cost_usd": 0.050, "total_tokens": 2500}
+              for tid in prune_ids
+          }
+          prune_cand = {
+              tid: {"rewards": [0.82, 0.84, 0.80], "cost_usd": 0.042, "total_tokens": 2050}
+              for tid in prune_ids
+          }
+          (work / "prune_base.json").write_text(json.dumps(prune_base), encoding="utf-8", newline="\n")
+          (work / "prune_cand.json").write_text(json.dumps(prune_cand), encoding="utf-8", newline="\n")
+          PY
+
+          set +e
+          uv run keelci gate \
+            --baseline "$WORK/atif_base" \
+            --candidate "$WORK/atif_clean" \
+            --diff "$WORK/diff_drift.json" \
+            --db-path "$WORK/keelci.duckdb" \
+            --gate-run-id "ci-preflight-block" \
+            --no-live \
+            --sarif "$WORK/gate_block.sarif.json" \
+            --pr-card "$WORK/gate_block_pr.md"
+          BLOCK_RC=$?
+          set -e
+          test "$BLOCK_RC" -eq 3
+
+          uv run keelci gate \
+            --baseline "$WORK/atif_base" \
+            --candidate "$WORK/atif_clean" \
+            --diff "$WORK/diff_clean.json" \
+            --db-path "$WORK/keelci.duckdb" \
+            --gate-run-id "ci-gate-clean" \
+            --no-live \
+            --sarif "$WORK/gate_clean.sarif.json" \
+            --pr-card "$WORK/gate_clean_pr.md" \
+            --harbor-metric "$WORK/gate_clean_metric.json"
+
+          set +e
+          uv run keelci gate \
+            --baseline "$WORK/atif_base" \
+            --candidate "$WORK/atif_regressed" \
+            --diff "$WORK/diff_clean.json" \
+            --db-path "$WORK/keelci.duckdb" \
+            --gate-run-id "ci-gate-regressed" \
+            --no-live \
+            --sarif "$WORK/gate_regressed.sarif.json" \
+            --pr-card "$WORK/gate_regressed_pr.md" \
+            --harbor-metric "$WORK/gate_regressed_metric.json" \
+            --json > "$WORK/gate_regressed.json"
+          REG_RC=$?
+          set -e
+          test "$REG_RC" -eq 1
+
+          uv run keelci blame \
+            --cells-json "$WORK/cells.json" \
+            --changepoint-json "$WORK/cp_series.json" \
+            --detector both \
+            --json > "$WORK/blame_full.json"
+
+          uv run keelci prune \
+            --control-id "legacy-ci-control" \
+            --suite-lock "$WORK/suite.lock.yaml" \
+            --mode mode-b \
+            --baseline-dir "$WORK/prune_base.json" \
+            --candidate-dir "$WORK/prune_cand.json" \
+            --audit-ledger "$WORK/holdout_audit.jsonl" \
+            --json > "$WORK/prune_full.json"
+
+          uv run python - "$WORK" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          work = Path(sys.argv[1])
+          blame_obj = json.loads((work / "blame_full.json").read_text(encoding="utf-8"))
+          prune_obj = json.loads((work / "prune_full.json").read_text(encoding="utf-8"))
+          (work / "blame_summary.json").write_text(
+              json.dumps(blame_obj["blame"], indent=2),
+              encoding="utf-8",
+              newline="\n",
+          )
+          (work / "prune_summary.json").write_text(
+              json.dumps(prune_obj["prune"], indent=2),
+              encoding="utf-8",
+              newline="\n",
+          )
+          PY
+
+          uv run keelci report \
+            --gate-run-id "ci-gate-regressed" \
+            --db-path "$WORK/keelci.duckdb" \
+            --diff "$WORK/diff_clean.json" \
+            --blame-json "$WORK/blame_summary.json" \
+            --prune-json "$WORK/prune_summary.json" \
+            --sarif "$WORK/final.sarif.json" \
+            --pr-card "$WORK/final_pr_card.md" \
+            --html "$WORK/dashboard.html" \
+            --harbor-metric "$WORK/metric.py" \
+            --json > "$WORK/report.json"
+
+          uv run keelci dashboard \
+            --db-path "$WORK/keelci.duckdb" \
+            --html "$WORK/suite_dashboard.html" \
+            --no-open \
+            --json > "$WORK/dashboard_meta.json"
+
+      - name: 10,000-trial Monte Carlo calibration sanity
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/keelci-ci"
+          uv run keelci calibrate --trials 10000 --tasks 50 --seed 42 --json > "$WORK/calibration.json"
+
+      - name: Validate SARIF 2.1.0 outputs & smoke-test reproduce.py
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/keelci-ci"
+          uv run python - "$WORK" <<'PY'
+          import sys
+          from pathlib import Path
+
+          from keelci.cli.reporters import validate_sarif_210
+
+          work = Path(sys.argv[1])
+          for sarif_name in (
+              "gate_block.sarif.json",
+              "gate_clean.sarif.json",
+              "gate_regressed.sarif.json",
+              "final.sarif.json",
+          ):
+              sarif_path = work / sarif_name
+              validate_sarif_210(sarif_path.read_text(encoding="utf-8"))
+          PY
+
+          uv run python benchmarks/reproduce.py \
+            --mode offline \
+            --mc-trials 500 \
+            --report-path "$WORK/BENCHMARK_REPORT.md" \
+            --assets-dir "$WORK/assets" \
+            --json-out "$WORK/reproduce.json"
+
+      - name: Publish PR card to GitHub Step Summary
+        run: cat "$RUNNER_TEMP/keelci-ci/final_pr_card.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload KeelCI CI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: keelci-gate-reports
+          path: |
+            ${{ runner.temp }}/keelci-ci/final.sarif.json
+            ${{ runner.temp }}/keelci-ci/final_pr_card.md
+            ${{ runner.temp }}/keelci-ci/dashboard.html
+            ${{ runner.temp }}/keelci-ci/suite_dashboard.html
+            ${{ runner.temp }}/keelci-ci/metric.py
+            ${{ runner.temp }}/keelci-ci/calibration.json
+            ${{ runner.temp }}/keelci-ci/reproduce.json
+            ${{ runner.temp }}/keelci-ci/BENCHMARK_REPORT.md
+            ${{ runner.temp }}/keelci-ci/assets/*.svg
+          retention-days: 14
+
+      - name: Post PR comment card (same-repo PRs)
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            const cardPath = `${process.env.RUNNER_TEMP}/keelci-ci/final_pr_card.md`;
+            const body = fs.readFileSync(cardPath, "utf8");
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });

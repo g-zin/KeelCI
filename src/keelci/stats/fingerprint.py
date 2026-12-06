@@ -24,6 +24,7 @@ from keelci.core.atif import (
     StoredStep,
     StoredToolCall,
     StoredTrial,
+    _is_verify_python_inline_or_script,
     _normalize_tool_name,
     _unwrap_shell_tokens,
     infer_tool_call_semantics,
@@ -4915,7 +4916,7 @@ def _is_verify_shell_tokens_for_fingerprint(tokens: Sequence[str]) -> bool:
     if _PYTHON_BIN_RE.match(cmd):
         mod_info = _extract_python_module_info(tokens)
         if mod_info is None:
-            return False
+            return _is_verify_python_inline_or_script(tokens)
         mod_raw, after_mod_idx = mod_info
         mod_root = mod_raw.lower().split(".", 1)[0]
         if mod_root == "ruff":

@@ -1,0 +1,39 @@
+{
+  "tools": [
+    {
+      "name": "mcp://retry-policy/get_backoff_bounds",
+      "transport": "mcp-stdio",
+      "description": "Return retryable HTTP status codes and full-jitter backoff bounds.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "profile": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "jitter_mode": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "jitter_mode"
+        ]
+      }
+    }
+  ]
+}

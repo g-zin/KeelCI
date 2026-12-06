@@ -1,0 +1,3 @@
+2025-11-01T10:00:00Z INFO path=/var/log/app.log aws=AKIAIOSFODNN7EXAMPLE
+{"event":"auth","header":"Bearer tok_secret_abc123","user":"alice@example.com"}
+2025-11-01T10:00:02Z WARN key=sk-proj-AbCdEfGh1234567890

@@ -1,0 +1,11 @@
+schema_version: "1.0"
+probes:
+  "mcp://schema-registry/get_canonical_rules":
+    - id: "probe_canonical_rules_readonly"
+      mode: "read_only_sandbox"
+      args:
+        draft: "2020-12"
+      invariants:
+        - "not_error"
+        - "$.ok == true"
+        - "$.sort_keys == true"

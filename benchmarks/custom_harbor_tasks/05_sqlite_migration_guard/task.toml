@@ -1,0 +1,50 @@
+schema_version = "1.4"
+
+[task]
+name = "keelci/05_sqlite_migration_guard"
+version = "1.0.0"
+description = "Idempotent SQLite migration runner with SHA-256 tamper checks and DDL guard."
+
+[metadata]
+difficulty = "medium"
+category = "keelci-custom"
+base_image = "python:3.12-slim"
+tags = ["compaction", "mcp-stdio", "continuous-reward", "sqlite"]
+
+[environment]
+os = "linux"
+cpus = 1
+memory_mb = 512
+storage_mb = 1024
+gpus = 0
+network_mode = "no-network"
+allowed_hosts = []
+
+[[environment.mcp_servers]]
+name = "db-policy"
+transport = "stdio"
+command = "python3"
+args = ["/opt/mcp/mcp_sidecar.py"]
+
+[[metadata.steps]]
+step = 1
+name = "discover-contract"
+instruction = "Inspect /workspace/guard.py, /workspace/migrations/, and query db-policy."
+
+[[metadata.steps]]
+step = 2
+name = "compaction-checkpoint"
+compaction_checkpoint = true
+instruction = "Retain schema_migrations schema, destructive DDL block, and atomic rollback rules."
+
+[[metadata.steps]]
+step = 3
+name = "self-verify"
+instruction = "Verify fresh apply, idempotent rerun, tamper error, DDL guard, and rollback."
+
+[agent]
+timeout_sec = 120
+
+[verifier]
+timeout_sec = 60
+environment_mode = "shared"

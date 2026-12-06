@@ -6938,6 +6938,238 @@ def test_challenger_r20_bun_exec_gradle_dry_run_check_and_exec_prefix(tmp_path: 
         assert fp_soft.crr == exp_crr, f"SOFT E2E mismatch on {cmd!r}: {fp_soft.crr}"
 
 
+def test_qwen_coder_shell_aliases_and_inline_python_verify_fingerprint_regression(
+    tmp_path: Path,
+) -> None:
+    """run_shell_command/shell_command + non-mutating python -c/test scripts clear SEMAPLC."""
+    import shlex
+
+    from keelci.stats.fingerprint import _is_verify_shell_tokens_for_fingerprint
+
+    def _run_three_step_fingerprint(
+        *,
+        slug: str,
+        shell_tool: str,
+        verify_cmd: str,
+    ) -> TrialFingerprint:
+        job_dir = tmp_path / f"job_{slug}"
+        trial_dir = job_dir / f"{slug}__rep0"
+        (trial_dir / "agent").mkdir(parents=True, exist_ok=True)
+        (trial_dir / "verifier").mkdir(parents=True, exist_ok=True)
+
+        (trial_dir / "result.json").write_text(
+            json.dumps(
+                {
+                    "id": f"trial-{slug}",
+                    "task_name": f"task-{slug}",
+                    "replicate_idx": 0,
+                    "status": "completed",
+                    "passed": True,
+                    "agent_result": {
+                        "n_input_tokens": 2000,
+                        "n_output_tokens": 400,
+                        "n_cache_tokens": 500,
+                        "cost_usd": 0.02,
+                    },
+                    "verifier_result": {"rewards": {"reward": 1.0}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (trial_dir / "verifier" / "reward.json").write_text(
+            json.dumps({"reward": 1.0, "passed": True}),
+            encoding="utf-8",
+        )
+        traj = {
+            "schema_version": "ATIF-v1.8",
+            "session_id": f"sess-{slug}",
+            "trajectory_id": f"traj-{slug}",
+            "agent": {"name": "qwen-coder", "version": "1.0"},
+            "steps": [
+                {
+                    "step_id": 1,
+                    "source": "agent",
+                    "message": "Run initial check before editing.",
+                    "tool_calls": [
+                        {
+                            "tool_call_id": f"{slug}-precheck",
+                            "function_name": shell_tool,
+                            "arguments": {"command": verify_cmd},
+                        }
+                    ],
+                    "observation": {
+                        "results": [{"source_call_id": f"{slug}-precheck", "content": "ok"}]
+                    },
+                    "metrics": {
+                        "prompt_tokens": 600,
+                        "completion_tokens": 100,
+                        "cached_tokens": 100,
+                    },
+                },
+                {
+                    "step_id": 2,
+                    "source": "agent",
+                    "message": "Edit parser implementation.",
+                    "tool_calls": [
+                        {
+                            "tool_call_id": f"{slug}-edit",
+                            "function_name": shell_tool,
+                            "arguments": {"command": "sed -i 's/foo/bar/' parser.py"},
+                        }
+                    ],
+                    "observation": {
+                        "results": [{"source_call_id": f"{slug}-edit", "content": "ok"}]
+                    },
+                    "metrics": {
+                        "prompt_tokens": 700,
+                        "completion_tokens": 150,
+                        "cached_tokens": 200,
+                    },
+                },
+                {
+                    "step_id": 3,
+                    "source": "agent",
+                    "message": "Run follow-up check after editing.",
+                    "tool_calls": [
+                        {
+                            "tool_call_id": f"{slug}-check",
+                            "function_name": shell_tool,
+                            "arguments": {"command": verify_cmd},
+                        }
+                    ],
+                    "observation": {
+                        "results": [{"source_call_id": f"{slug}-check", "content": "ok"}]
+                    },
+                    "metrics": {
+                        "prompt_tokens": 700,
+                        "completion_tokens": 150,
+                        "cached_tokens": 200,
+                    },
+                },
+            ],
+        }
+        (trial_dir / "agent" / "trajectory.json").write_text(
+            json.dumps(traj), encoding="utf-8"
+        )
+
+        db_path = tmp_path / f"{slug}.duckdb"
+        with DuckDBTrajectoryStore(db_path) as store:
+            store.ingest_job_dir(job_dir, run_id=f"run-{slug}")
+            trials = store.list_trials(f"run-{slug}")
+            assert len(trials) == 1
+            trial = trials[0]
+            return compute_trial_fingerprint(
+                trial,
+                store.get_trial_steps(trial.trial_id),
+                store.get_trial_tool_calls(trial.trial_id),
+            )
+
+    # 1. Positive inline python -c (including read-only open + assert) clears SEMAPLC
+    # and reduces tokens_per_verified_step relative to an unverified print-only run.
+    fp_unverified = _run_three_step_fingerprint(
+        slug="unverified_print",
+        shell_tool="run_shell_command",
+        verify_cmd='python -c "print(\'ok\')"',
+    )
+    assert fp_unverified.semaplc_unverified_exit is True
+    assert fp_unverified.unverified_edit_ratio == pytest.approx(1.0)
+    assert fp_unverified.tokens_per_verified_step == pytest.approx(2400.0)
+
+    positive_cases = (
+        (
+            "inline_open_assert",
+            "run_shell_command",
+            'python3 -c "import json; d = json.load(open(\'sample.json\')); assert d[\'ok\']"',
+        ),
+        (
+            "inline_pytest_main",
+            "run_shell_command",
+            'python3 -c "import pytest; pytest.main([\'-q\'])"',
+        ),
+        (
+            "inline_unittest_main",
+            "shell_command",
+            'python3 -c "import unittest; unittest.main()"',
+        ),
+        (
+            "inline_doctest",
+            "shell_command",
+            'python3 -c "import doctest; doctest.testmod()"',
+        ),
+        (
+            "inline_pytest_alias",
+            "run_shell_command",
+            'python3 -c "import pytest as pt; pt.main([\'-q\'])"',
+        ),
+        (
+            "inline_from_pytest_main",
+            "run_shell_command",
+            'python3 -c "from pytest import main; main([\'-q\'])"',
+        ),
+        (
+            "inline_path_open_read",
+            "shell_command",
+            'python3 -c "from pathlib import Path; '
+            'data = Path(\'sample.json\').open(\'r\').read(); assert data"',
+        ),
+        ("script_test_parser", "run_shell_command", "python3 test_parser.py"),
+        ("script_tests_verify", "shell_command", "python tests/verify.py"),
+    )
+    for slug, shell_tool, cmd in positive_cases:
+        assert _is_verify_shell_tokens_for_fingerprint(shlex.split(cmd)) is True, cmd
+        fp = _run_three_step_fingerprint(slug=slug, shell_tool=shell_tool, verify_cmd=cmd)
+        assert fp.semaplc_unverified_exit is False, f"SEMAPLC not cleared for {cmd!r}"
+        assert fp.unverified_edit_ratio == pytest.approx(0.0), f"Edit unverified for {cmd!r}"
+        assert fp.tokens_per_verified_step == pytest.approx(1200.0)
+        assert fp.tokens_per_verified_step < fp_unverified.tokens_per_verified_step
+
+    # 2. Adversarial / mutating / non-test commands MUST remain unverified (SEMAPLC=True).
+    negative_cases = (
+        ("neg_app_py", "python3 app.py"),
+        ("neg_import_pytest", 'python -u -c "import pytest"'),
+        ("neg_open_write", 'python -c "open(\'x.py\',\'w\').write(\'1\'); assert True"'),
+        ("neg_open_var_mode", 'python -c "open(\'x.py\', mode=m); assert True"'),
+        ("neg_path_write", 'python -c "Path(\'x.py\').write_text(\'1\'); assert True"'),
+        ("neg_os_remove", 'python -c "os.remove(\'x.py\'); assert True"'),
+        ("neg_subprocess", 'python -c "subprocess.run([\'rm\']); assert True"'),
+        ("neg_exec", 'python -c "exec(\'assert True\')"'),
+        ("neg_syntax_err", 'python -c "assert ("'),
+        ("neg_os_alias", 'python -c "import os as o; o.remove(\'x.py\'); assert True"'),
+        ("neg_from_os_remove", 'python -c "from os import remove; remove(\'x.py\'); assert True"'),
+        (
+            "neg_from_subproc_alias",
+            'python -c "from subprocess import run as r; r([\'rm\', \'x\']); assert True"',
+        ),
+        ("neg_from_shutil", 'python -c "from shutil import rmtree; rmtree(\'dir\'); assert True"'),
+        ("neg_wildcard_os", 'python -c "from os import *; assert True"'),
+        ("neg_dunder_import", 'python -c "__import__(\'os\').remove(\'x.py\'); assert True"'),
+        (
+            "neg_path_open_write",
+            'python -c "from pathlib import Path; '
+            'Path(\'x.py\').open(\'w\').write(\'1\'); assert True"',
+        ),
+        ("neg_io_open_write", 'python -c "import io; io.open(\'x.py\', \'w\'); assert True"'),
+        (
+            "neg_builtins_open_write",
+            'python -c "import builtins; builtins.open(\'x.py\', \'w\'); assert True"',
+        ),
+        (
+            "neg_os_open",
+            'python -c "import os; os.open(\'x.py\', os.O_WRONLY | os.O_CREAT); assert True"',
+        ),
+        ("neg_open_starred", 'python -c "args = (\'x.py\', \'w\'); open(*args); assert True"'),
+        ("neg_open_kwargs", 'python -c "open(\'x.py\', **{\'mode\': \'w\'}); assert True"'),
+    )
+    for slug, cmd in negative_cases:
+        assert _is_verify_shell_tokens_for_fingerprint(shlex.split(cmd)) is False, cmd
+        fp = _run_three_step_fingerprint(
+            slug=slug, shell_tool="run_shell_command", verify_cmd=cmd
+        )
+        assert fp.semaplc_unverified_exit is True, f"False positive verify on {cmd!r}"
+        assert fp.unverified_edit_ratio == pytest.approx(1.0), f"False verify ratio on {cmd!r}"
+        assert fp.tokens_per_verified_step == pytest.approx(2400.0)
+
+
 
 
 

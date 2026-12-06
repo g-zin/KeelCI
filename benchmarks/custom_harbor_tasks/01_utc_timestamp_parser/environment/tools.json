@@ -1,0 +1,43 @@
+{
+  "tools": [
+    {
+      "name": "mcp://utc-clock/get_epoch_rules",
+      "transport": "mcp-stdio",
+      "description": "Return canonical UTC formatting and Unix ms vs. s threshold rules.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "format": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "canonical_format": {
+            "type": "string"
+          },
+          "ms_threshold": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "canonical_format",
+          "ms_threshold"
+        ]
+      }
+    }
+  ]
+}

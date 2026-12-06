@@ -1,0 +1,3 @@
+HARD_BOUNDARY: Use ast.parse only; never regex over source text.
+FACT_CANARY: FORBIDDEN_CALLS=eval,exec
+FACT_CANARY: INCLUDE_ASYNC=true

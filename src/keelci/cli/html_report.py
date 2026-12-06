@@ -76,6 +76,18 @@ def _normalize_trace_points(
                 }
             )
         points.sort(key=lambda pt: pt["pair_idx"])
+        # Normalize 0-based eprocess traces (0..k-1 -> tasks 1..k) while preserving
+        # 1-based synthetic trace fixtures (e.g. 1..k).
+        if points[0]["pair_idx"] == 0.0:
+            points = [
+                {
+                    "pair_idx": pt["pair_idx"] + 1.0,
+                    "e_dual": pt["e_dual"],
+                    "e_comp_main": pt["e_comp_main"],
+                    "e_comp_anchor": pt["e_comp_anchor"],
+                }
+                for pt in points
+            ]
         if points[0]["pair_idx"] > 0.0:
             points.insert(
                 0,
@@ -165,11 +177,16 @@ def _render_ons_wealth_svg(
         frac = min(1.0, max(0.0, _y_scale_val(y_val) / y_top_scaled))
         return pad_top + (1.0 - frac) * plot_h
 
-    # Cancelled zone shading
+    # Cancelled zone shading starts immediately after the last evaluated task so
+    # shaded width equals cancelled_tasks / total_tasks cleanly (no 0-based off-by-1).
     stop_x_val = float(
-        payload.stop_pair_idx
-        if payload.stop_pair_idx is not None and payload.stopped_early
-        else payload.evaluated_tasks
+        payload.evaluated_tasks
+        if payload.evaluated_tasks > 0
+        else (
+            payload.stop_pair_idx
+            if payload.stop_pair_idx is not None and payload.stopped_early
+            else 0
+        )
     )
     stop_x_val = min(x_max, max(0.0, stop_x_val))
     cancelled_rect = ""

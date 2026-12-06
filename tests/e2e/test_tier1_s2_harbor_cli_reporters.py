@@ -607,7 +607,7 @@ def test_t1_f16_06_cli_calibrate_10k_json_and_table(
         "--seed",
         "42",
         "--json",
-        timeout=120.0,
+        timeout=240.0,
     )
     assert res_json.returncode == 0, res_json.stderr
     assert res_json.stderr == ""

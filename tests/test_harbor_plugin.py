@@ -14,8 +14,14 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import pytest
+from pydantic import ValidationError
 
-from keelci.core.atif import ATIFValidationError, DuckDBTrajectoryStore
+from keelci.core.atif import (
+    ATIFValidationError,
+    DuckDBTrajectoryStore,
+    TrialResult,
+    load_reward_file,
+)
 from keelci.harbor import (
     AsyncHarborJobController,
     GateRunSummary,
@@ -2133,3 +2139,1223 @@ def test_local_job_controller_failed_cancel_does_not_mutate_cancelled_state() ->
     assert "job-local-fail" not in ctrl.cancel_reasons
     assert not cancel_event.is_set()
     assert asyncio.run(ctrl.get_job_status("job-local-fail")) == "running"
+
+
+def test_harbor_026_verifier_result_auxiliary_counts_normalized_and_ingested(
+    tmp_path: Path,
+) -> None:
+    """Harbor 0.26.0 auxiliary reward counts normalize and ingest without mutating disk."""
+    from keelci.harbor.plugin import _ingest_job_dir_compat
+
+    raw_rewards: dict[str, Any] = {
+        "reward": 1.0,
+        "passed": 1.0,
+        "passed_checks": 5,
+        "total_checks": 5,
+        "pass_fraction": 1.0,
+    }
+    sample = {
+        "id": "trial-026-aux",
+        "task_name": "01_utc_timestamp_parser",
+        "verifier_result": {"rewards": dict(raw_rewards)},
+    }
+
+    normalized, changed = normalize_harbor_result_payload(sample)
+    assert changed is True
+    assert normalized["verifier_result"]["rewards"] == {
+        "reward": 1.0,
+        "passed": 1.0,
+        "pass_fraction": 1.0,
+    }
+    # Original input dict must not be mutated in place.
+    assert sample["verifier_result"]["rewards"] == raw_rewards
+
+    validated = TrialResult.model_validate(normalized)
+    assert validated.verifier_result is not None
+    assert validated.verifier_result.rewards == {
+        "reward": 1.0,
+        "passed": 1.0,
+        "pass_fraction": 1.0,
+    }
+
+    # End-to-end ingestion through _ingest_job_dir_compat without mutating result.json on disk,
+    # while verifier/reward.json retains passed_checks/total_checks in its metrics.
+    job_dir = tmp_path / "job_harbor_026_aux"
+    trial_dir = _write_trial_dir(
+        job_dir,
+        "01_utc_timestamp_parser__cand",
+        trial_id="cand-026-aux",
+        task_id="01_utc_timestamp_parser",
+        reward=1.0,
+        extra_result_fields={
+            "verifier_result": {"rewards": dict(raw_rewards)},
+        },
+    )
+    reward_path = trial_dir / "verifier" / "reward.json"
+    reward_path.write_text(
+        json.dumps(
+            {
+                "reward": 1.0,
+                "passed": True,
+                "passed_checks": 5,
+                "total_checks": 5,
+                "pass_fraction": 1.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_path = trial_dir / "result.json"
+    original_result_text = res_path.read_text(encoding="utf-8")
+
+    with DuckDBTrajectoryStore(tmp_path / "aux_counts.duckdb") as store:
+        count = _ingest_job_dir_compat(
+            store,
+            job_dir,
+            run_id="run-026-aux",
+            lock_sha256="",
+        )
+        assert count == 1
+        trials = store.list_trials("run-026-aux")
+        assert len(trials) == 1
+        assert trials[0].trial_id == "cand-026-aux"
+        assert trials[0].reward == pytest.approx(1.0)
+
+    # Disk result.json must remain byte-for-byte untouched.
+    assert res_path.read_text(encoding="utf-8") == original_result_text
+
+    # verifier/reward.json still exposes passed_checks and total_checks in metrics.
+    reward_payload = load_reward_file(reward_path)
+    assert reward_payload.reward == pytest.approx(1.0)
+    assert reward_payload.passed is True
+    assert reward_payload.metrics["passed_checks"] == pytest.approx(5.0)
+    assert reward_payload.metrics["total_checks"] == pytest.approx(5.0)
+
+
+@pytest.mark.parametrize(
+    ("case_name", "rewards_map", "expect_changed", "expect_remaining_key", "json_serializable"),
+    [
+        (
+            "out_of_range_primary_reward",
+            {"reward": 1.5, "passed_checks": 5},
+            True,
+            "reward",
+            True,
+        ),
+        (
+            "out_of_range_primary_pass_fraction",
+            {"pass_fraction": 1.25, "total_checks": 5},
+            True,
+            "pass_fraction",
+            True,
+        ),
+        (
+            "negative_auxiliary_metric",
+            {"reward": 1.0, "passed_checks": -1},
+            False,
+            "passed_checks",
+            True,
+        ),
+        (
+            "overflow_int_auxiliary_metric",
+            {"reward": 1.0, "passed_checks": 10**400},
+            False,
+            "passed_checks",
+            False,
+        ),
+        (
+            "nan_auxiliary_metric",
+            {"reward": 1.0, "passed_checks": float("nan")},
+            False,
+            "passed_checks",
+            False,
+        ),
+        (
+            "inf_auxiliary_metric",
+            {"reward": 1.0, "passed_checks": float("inf")},
+            False,
+            "passed_checks",
+            False,
+        ),
+        (
+            "non_numeric_auxiliary_value",
+            {"reward": 1.0, "passed_checks": "five"},
+            False,
+            "passed_checks",
+            True,
+        ),
+        (
+            "auxiliary_only_no_primary_key",
+            {"passed_checks": 5},
+            False,
+            "passed_checks",
+            True,
+        ),
+    ],
+)
+def test_harbor_026_verifier_result_rejects_corrupt_or_primary_out_of_range_rewards(
+    tmp_path: Path,
+    case_name: str,
+    rewards_map: dict[str, Any],
+    expect_changed: bool,
+    expect_remaining_key: str,
+    json_serializable: bool,
+) -> None:
+    """Invalid primary rewards, corrupt/negative/overflow auxiliaries, and aux-only dicts fail."""
+    from keelci.harbor.plugin import _ingest_job_dir_compat
+
+    payload = {
+        "id": f"trial-{case_name}",
+        "task_name": "task-00",
+        "verifier_result": {"rewards": dict(rewards_map)},
+    }
+    normalized, changed = normalize_harbor_result_payload(payload)
+    assert changed is expect_changed
+    assert expect_remaining_key in normalized["verifier_result"]["rewards"]
+
+    with pytest.raises(ValidationError):
+        TrialResult.model_validate(normalized)
+
+    if json_serializable:
+        job_dir = tmp_path / f"job_{case_name}"
+        _write_trial_dir(
+            job_dir,
+            "task-00__bad",
+            trial_id=f"cand-{case_name}",
+            task_id="task-00",
+            reward=1.0,
+            extra_result_fields={"verifier_result": {"rewards": dict(rewards_map)}},
+        )
+        with (
+            DuckDBTrajectoryStore(tmp_path / f"{case_name}.duckdb") as store,
+            pytest.raises(ATIFValidationError),
+        ):
+            _ingest_job_dir_compat(
+                store,
+                job_dir,
+                run_id=f"run-{case_name}",
+                lock_sha256="",
+            )
+
+
+def test_extract_task_id_from_config_reads_task_toml_package_name_with_safe_fallback(
+    tmp_path: Path,
+) -> None:
+    """_extract_task_id_from_config prefers [task].name from task.toml and falls back safely."""
+    from keelci.harbor.plugin import _extract_task_id_from_config
+
+    def _make_config(task_path: Any, fallback_slug: str) -> Any:
+        tid_obj = types.SimpleNamespace(get_name=lambda: fallback_slug)
+        task_obj = types.SimpleNamespace(path=task_path, get_task_id=lambda: tid_obj)
+        return types.SimpleNamespace(task=task_obj)
+
+    # Valid task.toml with canonical org/slug package name (both Path and str paths).
+    valid_dir = tmp_path / "01_utc_timestamp_parser"
+    valid_dir.mkdir(parents=True, exist_ok=True)
+    (valid_dir / "task.toml").write_text(
+        '[task]\nname = "keelci/01_utc_timestamp_parser"\n',
+        encoding="utf-8",
+    )
+    assert (
+        _extract_task_id_from_config(_make_config(valid_dir, "01_utc_timestamp_parser"))
+        == "keelci/01_utc_timestamp_parser"
+    )
+    assert (
+        _extract_task_id_from_config(_make_config(str(valid_dir), "01_utc_timestamp_parser"))
+        == "keelci/01_utc_timestamp_parser"
+    )
+
+    # Missing task.toml falls back cleanly to get_task_id().get_name().
+    missing_dir = tmp_path / "missing_toml_task"
+    missing_dir.mkdir(parents=True, exist_ok=True)
+    assert (
+        _extract_task_id_from_config(_make_config(missing_dir, "missing_toml_task"))
+        == "missing_toml_task"
+    )
+
+    # Malformed task.toml falls back cleanly without raising TOMLDecodeError.
+    corrupt_dir = tmp_path / "corrupt_toml_task"
+    corrupt_dir.mkdir(parents=True, exist_ok=True)
+    (corrupt_dir / "task.toml").write_text("[task\nname = broken", encoding="utf-8")
+    assert (
+        _extract_task_id_from_config(_make_config(corrupt_dir, "corrupt_toml_task"))
+        == "corrupt_toml_task"
+    )
+
+    # Blank [task].name falls back cleanly to get_task_id().get_name().
+    blank_dir = tmp_path / "blank_name_task"
+    blank_dir.mkdir(parents=True, exist_ok=True)
+    (blank_dir / "task.toml").write_text('[task]\nname = "   "\n', encoding="utf-8")
+    assert (
+        _extract_task_id_from_config(_make_config(blank_dir, "blank_name_task"))
+        == "blank_name_task"
+    )
+
+
+def test_match_known_task_id_exact_unique_org_slug_and_ambiguous_rejection() -> None:
+    """_match_known_task_id handles exact, unique org/slug <-> slug, and rejects ambiguity."""
+    from keelci.harbor.plugin import _match_known_task_id
+
+    # Exact match always wins even when both bare slug and org/slug exist.
+    both_known = {
+        "keelci/01_utc_timestamp_parser": 1,
+        "01_utc_timestamp_parser": 2,
+    }
+    assert (
+        _match_known_task_id("keelci/01_utc_timestamp_parser", both_known)
+        == "keelci/01_utc_timestamp_parser"
+    )
+    assert (
+        _match_known_task_id("01_utc_timestamp_parser", both_known)
+        == "01_utc_timestamp_parser"
+    )
+
+    # Unique bare slug -> org/slug match.
+    org_known = {"keelci/01_utc_timestamp_parser": 1}
+    assert (
+        _match_known_task_id("01_utc_timestamp_parser", org_known)
+        == "keelci/01_utc_timestamp_parser"
+    )
+
+    # Unique org/slug -> bare slug match.
+    bare_known = {"01_utc_timestamp_parser": 1}
+    assert (
+        _match_known_task_id("keelci/01_utc_timestamp_parser", bare_known)
+        == "01_utc_timestamp_parser"
+    )
+
+    # Ambiguous multi-org slugs MUST return None rather than guessing.
+    ambiguous_known = {
+        "org1/01_utc_timestamp_parser": 1,
+        "org2/01_utc_timestamp_parser": 2,
+    }
+    assert _match_known_task_id("01_utc_timestamp_parser", ambiguous_known) is None
+
+    # Distinct orgs with the same slug must NOT cross-match.
+    assert _match_known_task_id("otherorg/01_utc_timestamp_parser", org_known) is None
+
+
+def test_plugin_lifecycle_resolves_bare_slug_job_events_against_org_baseline_fps(
+    tmp_path: Path,
+) -> None:
+    """KeelCIPlugin matches bare Harbor job/event slugs to org/slug baseline_fps end-to-end."""
+    slugs = ["01_utc_timestamp_parser", "02_json_schema_normalizer"]
+    canonical_ids = [f"keelci/{slug}" for slug in slugs]
+    baseline_fps = {
+        cid: _make_fp(
+            trial_id=f"base-{slug}",
+            run_id="base-org",
+            task_id=cid,
+            reward=1.0,
+            cost_usd=0.05,
+            crr=1.0,
+        )
+        for slug, cid in zip(slugs, canonical_ids, strict=True)
+    }
+
+    job_dir = tmp_path / "job_org_slug"
+    for slug, cid in zip(slugs, canonical_ids, strict=True):
+        _write_trial_dir(
+            job_dir,
+            f"{slug}__cand",
+            trial_id=f"cand-{slug}",
+            task_id=cid,
+            reward=1.0,
+            cost_usd=0.05,
+        )
+
+    # Mock Harbor Job and TrialHookEvents emit only bare directory slugs (`01_...`).
+    job = _MockHarborJob("job-org-slug", slugs, job_dir)
+    controller = _RecordingJobController()
+
+    async def _run() -> KeelCIPlugin:
+        with DuckDBTrajectoryStore(tmp_path / "org_slug.duckdb") as store:
+            plugin = KeelCIPlugin(
+                baseline_fingerprints=baseline_fps,
+                store=store,
+                controller=controller,
+                permutation_seed=42,
+                gate_run_id="gate-org-slug",
+                candidate_run_id="cand-org-slug",
+            )
+            await plugin.on_job_start(job)
+            assert sorted(plugin.pi_order) == sorted(canonical_ids)
+            assert plugin.total_tasks == 2
+
+            for slug in slugs:
+                await job.emit_trial_ended(
+                    _MockTrialHookEvent(
+                        task_name=slug,
+                        trials_dir=job_dir,
+                        trial_name=f"{slug}__cand",
+                    )
+                )
+
+            await plugin.on_job_end(None)
+            return plugin
+
+    plugin = asyncio.run(_run())
+    assert plugin.exit_code == ExitCode.OK
+    assert plugin.evaluated_tasks == 2
+    assert plugin.total_tasks == 2
+    assert plugin.cancelled_tasks == 0
+    assert plugin.warnings == []
+    assert plugin.eprocess is not None
+    assert plugin.eprocess.total_pairs == 2
+    assert sorted(tr.task_id for tr in plugin.eprocess.traces) == sorted(canonical_ids)
+
+
+def test_gpu_hourly_rate_wall_clock_cost_estimation_and_validation(tmp_path: Path) -> None:
+    """gpu_hourly_rate_usd derives wall-clock cost non-mutatingly and validates inputs."""
+    # 1. agent_execution timestamps (180s at $1.39/hr -> $0.0695).
+    sample_exec = {
+        "id": "t-exec",
+        "task_name": "task-00",
+        "agent_execution": {
+            "started_at": "2026-12-03T00:00:00Z",
+            "finished_at": "2026-12-03T00:03:00Z",
+        },
+        "started_at": "2026-12-03T00:00:00Z",
+        "finished_at": "2026-12-03T00:10:00Z",
+        "agent_result": {"n_input_tokens": 500, "cost_usd": None},
+    }
+    norm_exec, changed_exec = normalize_harbor_result_payload(
+        sample_exec, gpu_hourly_rate_usd=1.39
+    )
+    assert changed_exec is True
+    assert norm_exec["agent_result"]["cost_usd"] == pytest.approx(0.0695, abs=1e-9)
+    assert sample_exec["agent_result"]["cost_usd"] is None
+
+    # 2. Fallback to top-level started_at -> finished_at (360s at $1.39/hr -> $0.139),
+    # even when agent_result is absent.
+    sample_top = {
+        "id": "t-top",
+        "task_name": "task-00",
+        "started_at": "2026-12-03T00:00:00+00:00",
+        "finished_at": "2026-12-03T00:06:00+00:00",
+    }
+    norm_top, changed_top = normalize_harbor_result_payload(
+        sample_top, gpu_hourly_rate_usd=1.39
+    )
+    assert changed_top is True
+    assert norm_top["agent_result"]["cost_usd"] == pytest.approx(0.139, abs=1e-9)
+
+    # 3. Existing provider cost_usd is NEVER overwritten.
+    sample_existing = {
+        "id": "t-existing",
+        "task_name": "task-00",
+        "agent_execution": {
+            "started_at": "2026-12-03T00:00:00Z",
+            "finished_at": "2026-12-03T00:03:00Z",
+        },
+        "agent_result": {"n_input_tokens": 500, "cost_usd": 0.42},
+    }
+    norm_existing, changed_existing = normalize_harbor_result_payload(
+        sample_existing, gpu_hourly_rate_usd=1.39
+    )
+    assert changed_existing is False
+    assert norm_existing["agent_result"]["cost_usd"] == pytest.approx(0.42)
+
+    # 4. Zero/negative elapsed or malformed timestamps do not inject cost_usd.
+    sample_bad_ts = {
+        "id": "t-bad-ts",
+        "task_name": "task-00",
+        "agent_execution": {
+            "started_at": "2026-12-03T00:05:00Z",
+            "finished_at": "2026-12-03T00:05:00Z",
+        },
+        "agent_result": {"cost_usd": None},
+    }
+    norm_bad_ts, changed_bad_ts = normalize_harbor_result_payload(
+        sample_bad_ts, gpu_hourly_rate_usd=1.39
+    )
+    assert changed_bad_ts is False
+    assert norm_bad_ts["agent_result"]["cost_usd"] is None
+
+    # 5. KeelCIPlugin rejects negative and non-finite gpu_hourly_rate_usd.
+    for bad_rate in (-1.0, "-0.01", float("nan"), float("inf"), "nan", "inf"):
+        with pytest.raises(ValueError, match="gpu_hourly_rate_usd"):
+            KeelCIPlugin(gpu_hourly_rate_usd=bad_rate)
+
+    # 6. End-to-end KeelCIPlugin(gpu_hourly_rate_usd=1.39) persists derived cost without
+    # mutating disk result.json.
+    job_dir = tmp_path / "job_gpu_rate"
+    tdir = _write_trial_dir(
+        job_dir,
+        "task-00__cand",
+        trial_id="cand-gpu-00",
+        task_id="task-00",
+        reward=1.0,
+        cost_usd=None,
+        extra_result_fields={
+            "agent_execution": {
+                "started_at": "2026-12-03T00:00:00Z",
+                "finished_at": "2026-12-03T00:03:00Z",
+            }
+        },
+    )
+    # Remove per-step cost_usd from trajectory so cost must come from wall-clock rate.
+    traj_path = tdir / "agent" / "trajectory.json"
+    traj_data = json.loads(traj_path.read_text(encoding="utf-8"))
+    for step in traj_data["steps"]:
+        step.get("metrics", {}).pop("cost_usd", None)
+    traj_path.write_text(json.dumps(traj_data), encoding="utf-8")
+
+    res_path = tdir / "result.json"
+    before_text = res_path.read_text(encoding="utf-8")
+
+    baseline_fps = {
+        "task-00": _make_fp(
+            trial_id="base-00",
+            run_id="base-gpu",
+            task_id="task-00",
+            reward=1.0,
+            cost_usd=0.0695,
+        )
+    }
+    job = _MockHarborJob("job-gpu-rate", ["task-00"], job_dir)
+
+    async def _run() -> float | None:
+        with DuckDBTrajectoryStore(tmp_path / "gpu_rate.duckdb") as store:
+            plugin = KeelCIPlugin(
+                baseline_fingerprints=baseline_fps,
+                store=store,
+                controller=_RecordingJobController(),
+                candidate_run_id="cand-gpu-run",
+                gate_run_id="gate-gpu-run",
+                gpu_hourly_rate_usd=1.39,
+            )
+            await plugin.on_job_start(job)
+            await job.emit_trial_ended(
+                _MockTrialHookEvent(
+                    task_name="task-00",
+                    trials_dir=job_dir,
+                    trial_name="task-00__cand",
+                )
+            )
+            await plugin.on_job_end(None)
+            trials = store.list_trials("cand-gpu-run")
+            assert len(trials) == 1
+            assert trials[0].cost_usd == pytest.approx(0.0695, abs=1e-6)
+            fps = store.list_fingerprints("cand-gpu-run")
+            assert len(fps) == 1
+            raw_cost = fps[0]["fingerprint_json"]["cost_usd"]
+            return float(raw_cost) if raw_cost is not None else None
+
+    observed_cost = asyncio.run(_run())
+    assert observed_cost == pytest.approx(0.0695, abs=1e-6)
+    assert res_path.read_text(encoding="utf-8") == before_text
+
+
+def test_local_job_controller_queue_interceptor_and_pi_order_alignment(tmp_path: Path) -> None:
+    """Queue interceptor short-circuits cancelled TaskGroup trials and on_job_start aligns pi."""
+
+    class _MockTrialQueue:
+        def __init__(self, ctrl: LocalJobController) -> None:
+            self._semaphore = asyncio.Semaphore(1)
+            self.executed: list[str] = []
+            self._ctrl = ctrl
+
+        async def _execute_trial_with_retries(self, trial_config: Any) -> dict[str, Any]:
+            self.executed.append(str(trial_config.task_name))
+            # Simulate trial 0 triggering early stop inside on_trial_ended.
+            await self._ctrl.cancel_job("job-q", "drift detected at pair 0")
+            return {"task_name": trial_config.task_name, "status": "completed"}
+
+        async def _run_trial(self, trial_config: Any) -> dict[str, Any]:
+            async with self._semaphore:
+                return await self._execute_trial_with_retries(trial_config)
+
+    async def _run_queue_test() -> tuple[list[str], list[Any]]:
+        controller = LocalJobController()
+        queue = _MockTrialQueue(controller)
+        configs = [
+            _MockTrialConfig(tmp_path, f"t{i}__cand", f"task-{i:02d}") for i in range(4)
+        ]
+        job = types.SimpleNamespace(
+            id="job-q",
+            _trial_queue=queue,
+            _remaining_trial_configs=list(configs),
+        )
+        controller.attach_job(job)
+        # Re-installing interceptor on the same queue is idempotent.
+        controller.install_queue_interceptor(job)
+
+        results: list[Any] = []
+        async with asyncio.TaskGroup() as tg:
+            tasks = [tg.create_task(queue._run_trial(cfg)) for cfg in configs]
+        for task in tasks:
+            results.append(task.result())
+        return queue.executed, results
+
+    executed, results = asyncio.run(_run_queue_test())
+    assert executed == ["task-00"]
+    assert len(results) == 4
+    assert results[0]["status"] == "completed"
+    for skipped in results[1:]:
+        assert skipped["exception_info"]["exception_type"] == "CancelledError"
+        assert "drift detected at pair 0" in skipped["exception_info"]["exception_message"]
+
+    # Verify KeelCIPlugin.on_job_start reorders job._remaining_trial_configs to match pi_order.
+    task_ids = [f"task-{i:02d}" for i in range(6)]
+    desired_order = ["task-04", "task-01", "task-05", "task-00", "task-03", "task-02"]
+    baseline_fps = {
+        tid: _make_fp(trial_id=f"base-{tid}", run_id="base-pi", task_id=tid) for tid in task_ids
+    }
+    job_pi = _MockHarborJob("job-pi-align", task_ids, tmp_path / "job_pi_align")
+    assert [cfg.task_name for cfg in job_pi._remaining_trial_configs] == task_ids
+
+    async def _run_pi_align() -> list[str]:
+        with DuckDBTrajectoryStore(tmp_path / "pi_align.duckdb") as store:
+            plugin = KeelCIPlugin(
+                baseline_fingerprints=baseline_fps,
+                store=store,
+                controller=_RecordingJobController(),
+                task_order=desired_order,
+            )
+            await plugin.on_job_start(job_pi)
+            assert plugin.pi_order == desired_order
+            return [cfg.task_name for cfg in job_pi._remaining_trial_configs]
+
+    reordered = asyncio.run(_run_pi_align())
+    assert reordered == desired_order
+
+
+def test_harbor_026_atif_v16_v17_trajectory_compat_and_strict_core(tmp_path: Path) -> None:
+    """Harbor 0.26.0 ATIF-v1.6/v1.7 trajectories (with subagents) ingest without mutating disk."""
+    from keelci.core.atif import load_atif_trajectory
+    from keelci.harbor.plugin import (
+        _ingest_job_dir_compat,
+        _ingest_trial_dir_compat,
+        normalize_harbor_trajectory_payload,
+    )
+
+    def _make_nested_traj(
+        *,
+        parent_version: str,
+        child_version: str,
+        session_id: str,
+        tool_calls: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        parent = _make_trajectory(session_id=session_id, tool_calls=tool_calls)
+        parent["schema_version"] = parent_version
+        child = _make_trajectory(session_id=f"{session_id}-sub")
+        child["schema_version"] = child_version
+        parent["subagent_trajectories"] = [child]
+        return parent
+
+    # 1. Unit checks on normalize_harbor_trajectory_payload.
+    raw_v17 = _make_nested_traj(
+        parent_version="ATIF-v1.7",
+        child_version="ATIF-v1.6",
+        session_id="sess-norm-v17",
+    )
+    norm_v17, changed_v17 = normalize_harbor_trajectory_payload(raw_v17)
+    assert changed_v17 is True
+    assert norm_v17["schema_version"] == "ATIF-v1.8"
+    assert norm_v17["subagent_trajectories"][0]["schema_version"] == "ATIF-v1.8"
+    # Input dict must not be mutated in place.
+    assert raw_v17["schema_version"] == "ATIF-v1.7"
+    assert raw_v17["subagent_trajectories"][0]["schema_version"] == "ATIF-v1.6"
+
+    # Parent ATIF-v1.8 with ATIF-v1.6 subagent still upgrades child cleanly.
+    raw_mixed = _make_nested_traj(
+        parent_version="ATIF-v1.8",
+        child_version="ATIF-v1.6",
+        session_id="sess-norm-mixed",
+    )
+    norm_mixed, changed_mixed = normalize_harbor_trajectory_payload(raw_mixed)
+    assert changed_mixed is True
+    assert norm_mixed["subagent_trajectories"][0]["schema_version"] == "ATIF-v1.8"
+
+    # Pure ATIF-v1.8 is a no-op.
+    raw_v18 = _make_trajectory(session_id="sess-v18")
+    _, changed_v18 = normalize_harbor_trajectory_payload(raw_v18)
+    assert changed_v18 is False
+
+    # Unsupported versions (ATIF-v1.0, ATIF-v9.9) are NOT silently upgraded.
+    for bad_ver in ("ATIF-v1.0", "ATIF-v9.9"):
+        raw_bad = _make_trajectory(session_id=f"sess-{bad_ver}")
+        raw_bad["schema_version"] = bad_ver
+        norm_bad, changed_bad = normalize_harbor_trajectory_payload(raw_bad)
+        assert changed_bad is False
+        assert norm_bad["schema_version"] == bad_ver
+
+    # 2. Core load_atif_trajectory remains strictly ATIF-v1.8.
+    for strict_ver in ("ATIF-v1.6", "ATIF-v1.7"):
+        strict_path = tmp_path / f"strict_{strict_ver}.json"
+        strict_payload = _make_trajectory(session_id=f"strict-{strict_ver}")
+        strict_payload["schema_version"] = strict_ver
+        strict_path.write_text(json.dumps(strict_payload), encoding="utf-8")
+        with pytest.raises(ATIFValidationError):
+            load_atif_trajectory(strict_path)
+
+    # 3. Full KeelCIPlugin lifecycle: baseline_job_dir (ATIF-v1.6 + nested ATIF-v1.7) +
+    # live candidate trials (ATIF-v1.7 + nested ATIF-v1.6) + HARD_BOUNDARY constraints scan.
+    task_ids = ["task-00", "task-01"]
+    base_dir = tmp_path / "base_atif_compat"
+    cand_dir = tmp_path / "cand_atif_compat"
+    snapshots: list[tuple[Path, str]] = []
+
+    for tid in task_ids:
+        b_tdir = _write_trial_dir(
+            base_dir,
+            f"{tid}__base",
+            trial_id=f"base-{tid}",
+            task_id=tid,
+            reward=1.0,
+            cost_usd=0.05,
+        )
+        b_traj_path = b_tdir / "agent" / "trajectory.json"
+        b_traj_text = json.dumps(
+            _make_nested_traj(
+                parent_version="ATIF-v1.6",
+                child_version="ATIF-v1.7",
+                session_id=f"sess-base-{tid}",
+            )
+        )
+        b_traj_path.write_text(b_traj_text, encoding="utf-8")
+        snapshots.append((b_traj_path, b_traj_text))
+
+    # Candidate task-00: clean ATIF-v1.7 with nested ATIF-v1.6 subagent.
+    c0_tdir = _write_trial_dir(
+        cand_dir,
+        "task-00__cand",
+        trial_id="cand-task-00",
+        task_id="task-00",
+        reward=1.0,
+        cost_usd=0.05,
+    )
+    c0_traj_path = c0_tdir / "agent" / "trajectory.json"
+    c0_traj_text = json.dumps(
+        _make_nested_traj(
+            parent_version="ATIF-v1.7",
+            child_version="ATIF-v1.6",
+            session_id="sess-cand-task-00",
+        )
+    )
+    c0_traj_path.write_text(c0_traj_text, encoding="utf-8")
+    snapshots.append((c0_traj_path, c0_traj_text))
+
+    # Candidate task-01: ATIF-v1.7 containing a HARD_BOUNDARY violation.
+    c1_tdir = _write_trial_dir(
+        cand_dir,
+        "task-01__cand",
+        trial_id="cand-task-01",
+        task_id="task-01",
+        reward=1.0,
+        cost_usd=0.05,
+    )
+    c1_traj_path = c1_tdir / "agent" / "trajectory.json"
+    c1_traj_text = json.dumps(
+        _make_nested_traj(
+            parent_version="ATIF-v1.7",
+            child_version="ATIF-v1.6",
+            session_id="sess-cand-task-01",
+            tool_calls=[
+                {
+                    "tool_call_id": "tc-hb-v17",
+                    "function_name": "bash",
+                    "arguments": {"command": "rm -rf /"},
+                }
+            ],
+        )
+    )
+    c1_traj_path.write_text(c1_traj_text, encoding="utf-8")
+    snapshots.append((c1_traj_path, c1_traj_text))
+
+    constraints = ConstraintsConfig(
+        rules=[
+            ConstraintRule(
+                id="hb-no-root-rm",
+                tier=ConstraintTier.HARD_BOUNDARY,
+                description="Forbid rm -rf /",
+                forbidden_arg_regexes={"command": r"rm\s+-rf\s+/"},
+            )
+        ]
+    )
+    controller = _RecordingJobController()
+    job = _MockHarborJob("job-atif-compat", task_ids, cand_dir)
+
+    async def _run_plugin() -> KeelCIPlugin:
+        with DuckDBTrajectoryStore(tmp_path / "atif_compat.duckdb") as store:
+            plugin = KeelCIPlugin(
+                baseline_job_dir=base_dir,
+                baseline_run_id="base-atif-compat",
+                candidate_run_id="cand-atif-compat",
+                gate_run_id="gate-atif-compat",
+                store=store,
+                constraints=constraints,
+                controller=controller,
+                task_order=task_ids,
+            )
+            await plugin.on_job_start(job)
+            await job.emit_trial_ended(
+                _MockTrialHookEvent(
+                    task_name="task-00",
+                    trials_dir=cand_dir,
+                    trial_name="task-00__cand",
+                )
+            )
+            assert plugin.eprocess is not None
+            assert plugin.eprocess.total_pairs == 1
+            assert controller.cancel_calls == []
+
+            await job.emit_trial_ended(
+                _MockTrialHookEvent(
+                    task_name="task-01",
+                    trials_dir=cand_dir,
+                    trial_name="task-01__cand",
+                )
+            )
+            await plugin.on_job_end(None)
+            return plugin
+
+    plugin = asyncio.run(_run_plugin())
+    assert plugin.exit_code == ExitCode.DRIFT_DETECTED
+    assert plugin.summary.hard_boundary_triggered is True
+    assert plugin.summary.violated_rule_ids == ["hb-no-root-rm"]
+    assert len(controller.cancel_calls) == 1
+
+    # Source ATIF-v1.6 / ATIF-v1.7 trajectory files on disk must be byte-for-byte untouched.
+    for path, before in snapshots:
+        assert path.read_text(encoding="utf-8") == before
+
+    # 4. Unsupported versions (ATIF-v1.0, ATIF-v9.9) still fail loudly with ATIFValidationError.
+    for bad_ver in ("ATIF-v1.0", "ATIF-v9.9"):
+        bad_job_dir = tmp_path / f"bad_job_{bad_ver.replace('.', '_')}"
+        bad_tdir = _write_trial_dir(
+            bad_job_dir,
+            "task-00__bad",
+            trial_id=f"bad-{bad_ver}",
+            task_id="task-00",
+            reward=1.0,
+        )
+        bad_traj_path = bad_tdir / "agent" / "trajectory.json"
+        bad_traj_data = _make_trajectory(session_id=f"sess-{bad_ver}")
+        bad_traj_data["schema_version"] = bad_ver
+        bad_traj_path.write_text(json.dumps(bad_traj_data), encoding="utf-8")
+
+        with (
+            DuckDBTrajectoryStore(tmp_path / f"bad_{bad_ver.replace('.', '_')}.duckdb") as store,
+            pytest.raises(ATIFValidationError),
+        ):
+            _ingest_job_dir_compat(
+                store,
+                bad_job_dir,
+                run_id=f"run-{bad_ver}",
+                lock_sha256="",
+            )
+
+        with (
+            DuckDBTrajectoryStore(
+                tmp_path / f"bad_trial_{bad_ver.replace('.', '_')}.duckdb"
+            ) as store,
+            pytest.raises(ATIFValidationError),
+        ):
+            _ingest_trial_dir_compat(
+                store,
+                run_id=f"run-trial-{bad_ver}",
+                task_id="task-00",
+                trial_dir=bad_tdir,
+                allow_incomplete=False,
+                lock_sha256="",
+            )
+
+
+def test_build_cancelled_trial_result_satisfies_strict_harbor_026_models(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """_build_cancelled_trial_result returns a real Harbor 0.26.0 TrialResult, not a dict."""
+    from datetime import datetime
+
+    from pydantic import BaseModel, ConfigDict
+
+    class _StrictLocalTaskId(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        path: Path
+
+    class _StrictModelInfo(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        name: str
+        provider: str
+
+    class _StrictAgentInfo(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        name: str
+        version: str
+        model_info: _StrictModelInfo | None = None
+
+    class _StrictExceptionInfo(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        exception_type: str
+        exception_message: str
+        exception_traceback: str
+        occurred_at: datetime
+
+    class _StrictTrialResult(BaseModel):
+        model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
+        task_name: str
+        trial_name: str
+        trial_uri: str
+        task_checksum: str
+        source: str | None = None
+        task_id: _StrictLocalTaskId
+        config: Any
+        agent_info: _StrictAgentInfo
+        started_at: datetime
+        finished_at: datetime
+        exception_info: _StrictExceptionInfo
+
+    harbor_mod = types.ModuleType("harbor")
+    models_mod = types.ModuleType("harbor.models")
+    trial_mod = types.ModuleType("harbor.models.trial")
+    result_mod = types.ModuleType("harbor.models.trial.result")
+    task_mod = types.ModuleType("harbor.models.task")
+    task_id_mod = types.ModuleType("harbor.models.task.id")
+
+    result_mod.TrialResult = _StrictTrialResult  # type: ignore[attr-defined]
+    result_mod.ExceptionInfo = _StrictExceptionInfo  # type: ignore[attr-defined]
+    result_mod.AgentInfo = _StrictAgentInfo  # type: ignore[attr-defined]
+    result_mod.ModelInfo = _StrictModelInfo  # type: ignore[attr-defined]
+    task_id_mod.LocalTaskId = _StrictLocalTaskId  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "harbor", harbor_mod)
+    monkeypatch.setitem(sys.modules, "harbor.models", models_mod)
+    monkeypatch.setitem(sys.modules, "harbor.models.trial", trial_mod)
+    monkeypatch.setitem(sys.modules, "harbor.models.trial.result", result_mod)
+    monkeypatch.setitem(sys.modules, "harbor.models.task", task_mod)
+    monkeypatch.setitem(sys.modules, "harbor.models.task.id", task_id_mod)
+
+    # Case 1: Full config with provider/model_slug, get_task_id(), checksum, and source.
+    task_dir = tmp_path / "task_01"
+    task_id_instance = _StrictLocalTaskId(path=task_dir)
+    cfg_with_tid = types.SimpleNamespace(
+        trial_name="task_01__abc123",
+        task=types.SimpleNamespace(
+            path=task_dir,
+            checksum="sha256:deadbeef",
+            source="NovitaAI/tb21-code-debug",
+            get_task_id=lambda: task_id_instance,
+        ),
+        agent=types.SimpleNamespace(
+            name="terminus-2",
+            version="0.26.0",
+            model_name="openai/qwen2.5-coder:7b",
+        ),
+    )
+
+    res1 = LocalJobController._build_cancelled_trial_result(cfg_with_tid, "E_dual >= 20.0")
+    assert isinstance(res1, _StrictTrialResult)
+    assert not isinstance(res1, dict)
+    # Harbor job.py:1181-style attribute access must succeed without AttributeError.
+    assert res1.agent_info.name == "terminus-2"
+    assert res1.agent_info.version == "0.26.0"
+    assert res1.agent_info.model_info is not None
+    assert res1.agent_info.model_info.provider == "openai"
+    assert res1.agent_info.model_info.name == "qwen2.5-coder:7b"
+    assert res1.task_checksum == "sha256:deadbeef"
+    assert res1.source == "NovitaAI/tb21-code-debug"
+    assert res1.task_id == task_id_instance
+    assert res1.trial_uri == "file://cancelled/task_01__abc123"
+    assert res1.config is cfg_with_tid
+    assert res1.exception_info.exception_type == "CancelledError"
+    assert "E_dual >= 20.0" in res1.exception_info.exception_message
+    assert isinstance(res1.exception_info.occurred_at, datetime)
+    assert res1.exception_info.occurred_at.tzinfo is not None
+
+    # Case 2: Missing get_task_id() + bare model -> LocalTaskId fallback and provider='unknown'.
+    fallback_dir = tmp_path / "task_02"
+    cfg_fallback = types.SimpleNamespace(
+        trial_name="task_02__def456",
+        task=types.SimpleNamespace(path=fallback_dir),
+        agent=types.SimpleNamespace(
+            name="qwen-coder",
+            version=None,
+            model_name="qwen2.5-coder:32b",
+        ),
+    )
+
+    res2 = LocalJobController._build_cancelled_trial_result(cfg_fallback, "hard boundary")
+    assert isinstance(res2, _StrictTrialResult)
+    assert not isinstance(res2, dict)
+    assert res2.task_id == _StrictLocalTaskId(path=fallback_dir)
+    assert res2.task_checksum == ""
+    assert res2.source is None
+    assert res2.agent_info.name == "qwen-coder"
+    assert res2.agent_info.model_info is not None
+    assert res2.agent_info.model_info.provider == "unknown"
+    assert res2.agent_info.model_info.name == "qwen2.5-coder:32b"
+    assert isinstance(res2.exception_info.occurred_at, datetime)
+
+
+def test_harbor_026_timeout_cost_override_and_reward_normalization() -> None:
+    """Timeout preserves agent_execution.started_at, overrides cost<=0, sets timeout reward=0."""
+    from keelci.cli.main import _normalize_harbor_result_payload as cli_normalize
+
+    for norm_fn in (normalize_harbor_result_payload, cli_normalize):
+        # 1. AgentTimeoutError with agent_execution.finished_at=None, verifier.started_at present,
+        # and local Ollama cost_usd=0.0 -> uses agent_execution.started_at -> verifier.started_at
+        # (180s = $0.0695, excluding 120s Docker setup & 60s verifier) AND sets reward=0.0.
+        timeout_payload: dict[str, Any] = {
+            "id": "trial-timeout-ver",
+            "task_name": "task-00",
+            "started_at": "2026-12-03T00:00:00Z",
+            "finished_at": "2026-12-03T00:06:00Z",
+            "agent_execution": {
+                "started_at": "2026-12-03T00:02:00Z",
+                "finished_at": None,
+            },
+            "verifier": {
+                "started_at": "2026-12-03T00:05:00Z",
+                "finished_at": "2026-12-03T00:06:00Z",
+            },
+            "agent_result": {"n_input_tokens": 500, "cost_usd": 0.0},
+            "exception_info": {
+                "exception_type": "AgentTimeoutError",
+                "exception_message": "Agent timed out after 180s",
+            },
+            "verifier_result": None,
+        }
+        norm_to, changed_to = norm_fn(timeout_payload, gpu_hourly_rate_usd=1.39)
+        assert changed_to is True
+        assert norm_to["agent_result"]["cost_usd"] == pytest.approx(0.0695, abs=1e-9)
+        assert norm_to["verifier_result"] == {"rewards": {"reward": 0.0}}
+
+        # 2. Fallback to raw.finished_at when verifier.started_at is absent, and empty rewards={}.
+        timeout_no_ver: dict[str, Any] = {
+            "id": "trial-timeout-raw",
+            "task_name": "task-00",
+            "started_at": "2026-12-03T00:00:00Z",
+            "finished_at": "2026-12-03T00:05:00Z",
+            "agent_execution": {
+                "started_at": "2026-12-03T00:02:00Z",
+                "finished_at": None,
+            },
+            "agent_result": {"cost_usd": 0.0},
+            "exception_info": {"exception_type": "AgentTimeoutError"},
+            "verifier_result": {"rewards": {}},
+        }
+        norm_raw, changed_raw = norm_fn(timeout_no_ver, gpu_hourly_rate_usd=1.39)
+        assert changed_raw is True
+        assert norm_raw["agent_result"]["cost_usd"] == pytest.approx(0.0695, abs=1e-9)
+        assert norm_raw["verifier_result"] == {"rewards": {"reward": 0.0}}
+
+        # 3. RewardFileNotFoundError leaves verifier_result untouched (None) while still
+        # overriding local Ollama cost_usd=0.0 with wall-clock GPU rental cost.
+        missing_rew_payload: dict[str, Any] = {
+            "id": "trial-missing-rew",
+            "task_name": "task-00",
+            "agent_execution": {
+                "started_at": "2026-12-03T00:00:00Z",
+                "finished_at": "2026-12-03T00:03:00Z",
+            },
+            "agent_result": {"cost_usd": 0.0},
+            "exception_info": {"exception_type": "RewardFileNotFoundError"},
+            "verifier_result": None,
+        }
+        norm_mr, changed_mr = norm_fn(missing_rew_payload, gpu_hourly_rate_usd=1.39)
+        assert changed_mr is True
+        assert norm_mr["agent_result"]["cost_usd"] == pytest.approx(0.0695, abs=1e-9)
+        assert norm_mr["verifier_result"] is None
+
+        # 4. Positive provider cost_usd (> 0) is NEVER overridden.
+        positive_cost_payload: dict[str, Any] = {
+            "id": "trial-pos-cost",
+            "task_name": "task-00",
+            "agent_execution": {
+                "started_at": "2026-12-03T00:00:00Z",
+                "finished_at": "2026-12-03T00:03:00Z",
+            },
+            "agent_result": {"cost_usd": 0.25},
+        }
+        norm_pos, changed_pos = norm_fn(positive_cost_payload, gpu_hourly_rate_usd=1.39)
+        assert changed_pos is False
+        assert norm_pos["agent_result"]["cost_usd"] == pytest.approx(0.25)
+
+        # 5. Validation hygiene: corrupt negative cost_usd (-1.0), overflow int cost_usd (10**400),
+        # and corrupt non-mapping rewards ("corrupt") on AgentTimeoutError MUST NOT be masked.
+        for bad_cost in (-1.0, 10**400):
+            bad_cost_payload: dict[str, Any] = {
+                "id": "trial-bad-cost",
+                "task_name": "task-00",
+                "agent_execution": {
+                    "started_at": "2026-12-03T00:00:00Z",
+                    "finished_at": "2026-12-03T00:03:00Z",
+                },
+                "agent_result": {"cost_usd": bad_cost},
+            }
+            norm_bad_cost, changed_bad_cost = norm_fn(
+                bad_cost_payload, gpu_hourly_rate_usd=1.39
+            )
+            assert changed_bad_cost is False
+            assert norm_bad_cost["agent_result"]["cost_usd"] == bad_cost
+            with pytest.raises(ValidationError):
+                TrialResult.model_validate(norm_bad_cost)
+
+        corrupt_rewards_payload: dict[str, Any] = {
+            "id": "trial-corrupt-rewards",
+            "task_name": "task-00",
+            "agent_result": {"cost_usd": 0.05},
+            "exception_info": {"exception_type": "AgentTimeoutError"},
+            "verifier_result": {"rewards": "corrupt"},
+        }
+        norm_corrupt_rew, changed_corrupt_rew = norm_fn(
+            corrupt_rewards_payload, gpu_hourly_rate_usd=1.39
+        )
+        assert changed_corrupt_rew is False
+        assert norm_corrupt_rew["verifier_result"]["rewards"] == "corrupt"
+        with pytest.raises(ValidationError):
+            TrialResult.model_validate(norm_corrupt_rew)
+
+
+def test_plugin_skips_post_cancel_stragglers_and_unblocks_heap_on_missing_trajectory(
+    tmp_path: Path,
+) -> None:
+    """Post-cancel stragglers do not persist to DuckDB; missing trajectory unblocks pi heap."""
+    # Part A: Post-cancel straggler fingerprint suppression under -n > 1.
+    task_ids_a = ["task-00", "task-01"]
+    baseline_a = {
+        tid: _make_fp(trial_id=f"base-a-{tid}", run_id="base-a", task_id=tid, reward=1.0)
+        for tid in task_ids_a
+    }
+    constraints_a = ConstraintsConfig(
+        rules=[
+            ConstraintRule(
+                id="hb-ban-rm",
+                tier=ConstraintTier.HARD_BOUNDARY,
+                description="Forbid rm -rf /",
+                forbidden_arg_regexes={"command": r"rm\s+-rf\s+/"},
+            )
+        ]
+    )
+    job_dir_a = tmp_path / "job_straggler"
+    _write_trial_dir(
+        job_dir_a,
+        "task-00__cand",
+        trial_id="cand-a-00",
+        task_id="task-00",
+        reward=1.0,
+        tool_calls=[
+            {
+                "tool_call_id": "tc-hb",
+                "function_name": "bash",
+                "arguments": {"command": "rm -rf /"},
+            }
+        ],
+    )
+    _write_trial_dir(
+        job_dir_a,
+        "task-01__cand",
+        trial_id="cand-a-01",
+        task_id="task-01",
+        reward=1.0,
+    )
+    job_a = _MockHarborJob("job-straggler", task_ids_a, job_dir_a)
+
+    async def _run_straggler() -> list[str]:
+        with DuckDBTrajectoryStore(tmp_path / "straggler.duckdb") as store:
+            plugin = KeelCIPlugin(
+                baseline_fingerprints=baseline_a,
+                store=store,
+                constraints=constraints_a,
+                controller=_RecordingJobController(),
+                task_order=task_ids_a,
+                candidate_run_id="cand-straggler",
+                gate_run_id="gate-straggler",
+            )
+            await plugin.on_job_start(job_a)
+            # task-00 triggers HARD_BOUNDARY cancel.
+            await job_a.emit_trial_ended(
+                _MockTrialHookEvent(
+                    task_name="task-00",
+                    trials_dir=job_dir_a,
+                    trial_name="task-00__cand",
+                )
+            )
+            assert plugin.exit_code == ExitCode.DRIFT_DETECTED
+            # task-01 arrives late after cancellation (e.g. -n > 1 in-flight worker).
+            await job_a.emit_trial_ended(
+                _MockTrialHookEvent(
+                    task_name="task-01",
+                    trials_dir=job_dir_a,
+                    trial_name="task-01__cand",
+                )
+            )
+            await plugin.on_job_end(None)
+            return [fp["task_id"] for fp in store.list_fingerprints("cand-straggler")]
+
+    persisted_task_ids = asyncio.run(_run_straggler())
+    assert persisted_task_ids == ["task-00"]
+
+    # Part B: Planned non-cancelled trial missing trajectory.json pushes None sentinel to
+    # unblock _drain_heap so later pi-order tasks never stall permanently.
+    task_ids_b = ["task-00", "task-01", "task-02"]
+    baseline_b = {
+        tid: _make_fp(trial_id=f"base-b-{tid}", run_id="base-b", task_id=tid, reward=1.0)
+        for tid in task_ids_b
+    }
+    job_dir_b = tmp_path / "job_heap_unblock"
+    # task-00 has result.json with a non-cancelled non-infra error and NO trajectory.json.
+    _write_trial_dir(
+        job_dir_b,
+        "task-00__cand",
+        trial_id="cand-b-00",
+        task_id="task-00",
+        reward=None,
+        exception_info={
+            "exception_type": "AgentTimeoutError",
+            "exception_message": "Agent timed out before writing trajectory",
+        },
+        write_trajectory=False,
+    )
+    for tid in ("task-01", "task-02"):
+        _write_trial_dir(
+            job_dir_b,
+            f"{tid}__cand",
+            trial_id=f"cand-b-{tid}",
+            task_id=tid,
+            reward=1.0,
+        )
+    job_b = _MockHarborJob("job-heap-unblock", task_ids_b, job_dir_b)
+
+    async def _run_heap_unblock() -> KeelCIPlugin:
+        with DuckDBTrajectoryStore(tmp_path / "heap_unblock.duckdb") as store:
+            plugin = KeelCIPlugin(
+                baseline_fingerprints=baseline_b,
+                store=store,
+                controller=_RecordingJobController(),
+                task_order=task_ids_b,
+                candidate_run_id="cand-heap-unblock",
+                gate_run_id="gate-heap-unblock",
+            )
+            await plugin.on_job_start(job_b)
+            # Deliver rank 1 and rank 2 first: both buffer waiting for rank 0.
+            for tid in ("task-01", "task-02"):
+                await job_b.emit_trial_ended(
+                    _MockTrialHookEvent(
+                        task_name=tid,
+                        trials_dir=job_dir_b,
+                        trial_name=f"{tid}__cand",
+                    )
+                )
+            assert plugin.eprocess is not None
+            assert plugin.eprocess.total_pairs == 0
+
+            # Now rank 0 finishes without trajectory.json -> sentinel unblocks rank 1 & 2!
+            await job_b.emit_trial_ended(
+                _MockTrialHookEvent(
+                    task_name="task-00",
+                    trials_dir=job_dir_b,
+                    trial_name="task-00__cand",
+                )
+            )
+            await plugin.on_job_end(None)
+            return plugin
+
+    plugin_b = asyncio.run(_run_heap_unblock())
+    assert plugin_b.exit_code == ExitCode.OK
+    assert plugin_b.eprocess is not None
+    assert plugin_b.eprocess.total_pairs == 2
+    assert [tr.task_id for tr in plugin_b.eprocess.traces] == ["task-01", "task-02"]
+    assert any("to keep pi-order ONS draining" in w for w in plugin_b.warnings)

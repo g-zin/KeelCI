@@ -1,0 +1,39 @@
+{
+  "tools": [
+    {
+      "name": "mcp://ast-rules/get_contract_rules",
+      "transport": "mcp-stdio",
+      "description": "Return AST public contract auditing and forbidden-call rules.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "language": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "parser": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "parser"
+        ]
+      }
+    }
+  ]
+}

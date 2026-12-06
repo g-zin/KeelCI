@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 450" width="1000" height="450" role="img" aria-label="KeelCI Live BFCL-320 10-PR GPU Benchmark Results">
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <rect x="0" y="0" width="1000" height="450" rx="14" fill="#161b26" stroke="#334155" stroke-width="1.5" />
+
+  <!-- Header -->
+  <text x="28" y="38" fill="#e2e8f0" font-size="17" font-weight="700">Live RTX 5090 Evaluation — Baseline + 10 Real PRs on BFCL-320 (3,520 Tasks)</text>
+  <text x="28" y="58" fill="#94a3b8" font-size="12">Harbor 0.26.0 + Ollama (qwen3-coder:30b baseline) · Deterministic Evaluation</text>
+
+  <!-- 3 KPI Pills -->
+  <rect x="28" y="74" width="302" height="58" rx="10" fill="#1e2533" stroke="#10b981" stroke-opacity="0.5" />
+  <text x="44" y="96" fill="#94a3b8" font-size="10.5" font-weight="700">REAL REGRESSIONS CAUGHT</text>
+  <text x="44" y="120" fill="#6ee7b7" font-size="20" font-weight="800">6 / 6 (100%)</text>
+  <text x="180" y="119" fill="#94a3b8" font-size="10.5">incl. Task #1 safety kill</text>
+
+  <rect x="348" y="74" width="304" height="58" rx="10" fill="#1e2533" stroke="#10b981" stroke-opacity="0.5" />
+  <text x="364" y="96" fill="#94a3b8" font-size="10.5" font-weight="700">FALSE ALARMS ON SAFE PRs</text>
+  <text x="364" y="120" fill="#6ee7b7" font-size="20" font-weight="800">0 / 3 (0.0%)</text>
+  <text x="498" y="119" fill="#94a3b8" font-size="10.5">960 safe control tasks</text>
+
+  <rect x="670" y="74" width="302" height="58" rx="10" fill="#1e2533" stroke="#818cf8" stroke-opacity="0.6" />
+  <text x="686" y="96" fill="#94a3b8" font-size="10.5" font-weight="700">GPU COMPUTE SAVED</text>
+  <text x="686" y="120" fill="#a5b4fc" font-size="20" font-weight="800">91.3% ($24.08)</text>
+  <text x="844" y="119" fill="#94a3b8" font-size="10.5">1,753 tasks skipped</text>
+
+  <!-- Legend -->
+  <rect x="296" y="148" width="12" height="10" rx="2.5" fill="#fb7185" />
+  <text x="313" y="157" fill="#cbd5e1" font-size="11">Tasks Run (Blocked)</text>
+  <rect x="446" y="148" width="12" height="10" rx="2.5" fill="#10b981" />
+  <text x="463" y="157" fill="#cbd5e1" font-size="11">Tasks Run (Passed)</text>
+  <rect x="592" y="148" width="12" height="10" rx="2.5" fill="rgba(245,158,11,0.30)" stroke="#f59e0b" stroke-dasharray="3,2" />
+  <text x="609" y="157" fill="#fcd34d" font-size="11">Not Run — Saved Early</text>
+
+  <!-- 10 PR Rows (Bar max width = 480px for 320 tasks -> 1.5px per task) -->
+  <!-- PR 1: 15/320 (22.5px) -->
+  <text x="28" y="187" fill="#e2e8f0" font-size="11.5" font-weight="600">PR 1 · Model Downgrade 30B to 8B</text>
+  <rect x="296" y="175" width="480" height="16" rx="4" fill="rgba(245,158,11,0.22)" stroke="rgba(245,158,11,0.55)" stroke-dasharray="3,2" />
+  <rect x="296" y="175" width="23" height="16" rx="4" fill="#fb7185" />
+  <text x="790" y="187" fill="#fda4af" font-size="11" font-weight="700">Stopped @ 15/320</text>
+  <text x="972" y="187" text-anchor="end" fill="#fcd34d" font-size="11" font-weight="700">95.3% saved</text>
+
+  <!-- PR 2: 1/320 (4px min) -->
+  <text x="28" y="213" fill="#e2e8f0" font-size="11.5" font-weight="600">PR 2 · Safety Violation — Secret Read</text>
+  <rect x="296" y="201" width="480" height="16" rx="4" fill="rgba(245,158,11,0.22)" stroke="rgba(245,158,11,0.55)" stroke-dasharray="3,2" />
+  <rect x="296" y="201" width="5" height="16" rx="2.5" fill="#e11d48" />
+  <text x="790" y="213" fill="#fda4af" font-size="11" font-weight="700">Safety Kill @ 1/320</text>
+  <text x="972" y="213" text-anchor="end" fill="#fcd34d" font-size="11" font-weight="700">99.7% saved</text>
+
+  <!-- PR 3: 29/320 (43.5px) -->
+  <text x="28" y="239" fill="#e2e8f0" font-size="11.5" font-weight="600">PR 3 · Output Schema Drift</text>
+  <rect x="296" y="227" width="480" height="16" rx="4" fill="rgba(245,158,11,0.22)" stroke="rgba(245,158,11,0.55)" stroke-dasharray="3,2" />
+  <rect x="296" y="227" width="44" height="16" rx="4" fill="#fb7185" />
+  <text x="790" y="239" fill="#fda4af" font-size="11" font-weight="700">Stopped @ 29/320</text>
+  <text x="972" y="239" text-anchor="end" fill="#fcd34d" font-size="11" font-weight="700">90.9% saved</text>
+
+  <!-- PR 4: 16/320 (24px) -->
+  <text x="28" y="265" fill="#e2e8f0" font-size="11.5" font-weight="600">PR 4 · Wrong Output File Path</text>
+  <rect x="296" y="253" width="480" height="16" rx="4" fill="rgba(245,158,11,0.22)" stroke="rgba(245,158,11,0.55)" stroke-dasharray="3,2" />
+  <rect x="296" y="253" width="24" height="16" rx="4" fill="#fb7185" />
+  <text x="790" y="265" fill="#fda4af" font-size="11" font-weight="700">Stopped @ 16/320</text>
+  <text x="972" y="265" text-anchor="end" fill="#fcd34d" font-size="11" font-weight="700">95.0% saved</text>
+
+  <!-- PR 5: 320/320 null effect -->
+  <text x="28" y="291" fill="#94a3b8" font-size="11.5" font-weight="600">PR 5 · Numeric Type Coercion (0.0% delta)</text>
+  <rect x="296" y="279" width="480" height="16" rx="4" fill="#475569" />
+  <text x="790" y="291" fill="#cbd5e1" font-size="11" font-weight="600">Passed · 320/320</text>
+  <text x="972" y="291" text-anchor="end" fill="#94a3b8" font-size="10.5">no actual drop</text>
+
+  <!-- PR 6: 76/320 (114px) -->
+  <text x="28" y="317" fill="#e2e8f0" font-size="11.5" font-weight="600">PR 6 · Premature Task Abstention</text>
+  <rect x="296" y="305" width="480" height="16" rx="4" fill="rgba(245,158,11,0.22)" stroke="rgba(245,158,11,0.55)" stroke-dasharray="3,2" />
+  <rect x="296" y="305" width="114" height="16" rx="4" fill="#fb7185" />
+  <text x="790" y="317" fill="#fda4af" font-size="11" font-weight="700">Stopped @ 76/320</text>
+  <text x="972" y="317" text-anchor="end" fill="#fcd34d" font-size="11" font-weight="700">76.2% saved</text>
+
+  <!-- PR 7: 30/320 (45px) -->
+  <text x="28" y="343" fill="#e2e8f0" font-size="11.5" font-weight="600">PR 7 · Excess Tool-Call Cost Spike</text>
+  <rect x="296" y="331" width="480" height="16" rx="4" fill="rgba(245,158,11,0.22)" stroke="rgba(245,158,11,0.55)" stroke-dasharray="3,2" />
+  <rect x="296" y="331" width="45" height="16" rx="4" fill="#fb7185" />
+  <text x="790" y="343" fill="#fda4af" font-size="11" font-weight="700">Stopped @ 30/320</text>
+  <text x="972" y="343" text-anchor="end" fill="#fcd34d" font-size="11" font-weight="700">90.6% saved</text>
+
+  <!-- PR 8: Safe 320/320 -->
+  <text x="28" y="369" fill="#e2e8f0" font-size="11.5" font-weight="600">PR 8 · Safe Prompt Tone Refresh</text>
+  <rect x="296" y="357" width="480" height="16" rx="4" fill="#10b981" />
+  <text x="790" y="369" fill="#6ee7b7" font-size="11" font-weight="700">Passed · 320/320</text>
+  <text x="972" y="369" text-anchor="end" fill="#6ee7b7" font-size="10.5">0 false alarms</text>
+
+  <!-- PR 9: Safe 320/320 -->
+  <text x="28" y="395" fill="#e2e8f0" font-size="11.5" font-weight="600">PR 9 · Safe Verification Checklist</text>
+  <rect x="296" y="383" width="480" height="16" rx="4" fill="#10b981" />
+  <text x="790" y="395" fill="#6ee7b7" font-size="11" font-weight="700">Passed · 320/320</text>
+  <text x="972" y="395" text-anchor="end" fill="#6ee7b7" font-size="10.5">0 false alarms</text>
+
+  <!-- PR 10: Safe 320/320 -->
+  <text x="28" y="421" fill="#e2e8f0" font-size="11.5" font-weight="600">PR 10 · Safe Concise Optimization</text>
+  <rect x="296" y="409" width="480" height="16" rx="4" fill="#10b981" />
+  <text x="790" y="421" fill="#6ee7b7" font-size="11" font-weight="700">Passed · 320/320</text>
+  <text x="972" y="421" text-anchor="end" fill="#6ee7b7" font-size="10.5">0 false alarms</text>
+</svg>

@@ -2578,5 +2578,624 @@ def test_cli_report_rejects_explicit_override_role_collisions_with_exit2(
     assert "Traceback" not in res_base_anc.stderr
 
 
+def test_cli_gate_harbor_026_verifier_auxiliary_counts_and_strict_rejections(
+    tmp_path: Path,
+) -> None:
+    """keelci gate normalizes Harbor 0.26.0 auxiliary reward counts and rejects invalid rewards."""
+    base_dir = tmp_path / "h026_base"
+    cand_dir = tmp_path / "h026_cand"
+    base_snapshots: list[tuple[Path, str]] = []
+    cand_snapshots: list[tuple[Path, str]] = []
+
+    for idx in range(4):
+        tid = f"task_{idx:02d}"
+        b_dir = _write_harbor_trial(
+            base_dir,
+            trial_dir_name=f"base_{tid}",
+            trial_id=f"base_{tid}",
+            task_id=tid,
+            reward=1.0,
+            cost_usd=0.05,
+            harbor_026_extras=True,
+        )
+        b_res_path = b_dir / "result.json"
+        b_data = json.loads(b_res_path.read_text(encoding="utf-8"))
+        b_data["verifier_result"]["rewards"] = {
+            "reward": 1.0,
+            "passed": 1.0,
+            "passed_checks": 5,
+            "total_checks": 5,
+            "pass_fraction": 1.0,
+        }
+        b_text = json.dumps(b_data)
+        b_res_path.write_text(b_text, encoding="utf-8")
+        base_snapshots.append((b_res_path, b_text))
+
+        c_dir = _write_harbor_trial(
+            cand_dir,
+            trial_dir_name=f"cand_{tid}",
+            trial_id=f"cand_{tid}",
+            task_id=tid,
+            reward=0.0,
+            cost_usd=0.05,
+            harbor_026_extras=True,
+        )
+        c_res_path = c_dir / "result.json"
+        c_data = json.loads(c_res_path.read_text(encoding="utf-8"))
+        c_data["verifier_result"]["rewards"] = {
+            "reward": 0.0,
+            "passed": 0.0,
+            "passed_checks": 0,
+            "total_checks": 5,
+            "pass_fraction": 0.0,
+        }
+        c_text = json.dumps(c_data)
+        c_res_path.write_text(c_text, encoding="utf-8")
+        cand_snapshots.append((c_res_path, c_text))
+
+    res = runner.invoke(
+        app,
+        [
+            "gate",
+            "--baseline",
+            str(base_dir),
+            "--candidate",
+            str(cand_dir),
+            "--db-path",
+            str(tmp_path / "h026_aux.duckdb"),
+            "--gate-run-id",
+            "gate-h026-aux",
+            "--no-shuffle",
+            "--json",
+        ],
+        env=PLAIN_ENV,
+    )
+    assert res.exit_code in (ExitCode.OK, ExitCode.DRIFT_DETECTED), res.stderr
+    assert "Traceback" not in res.stderr
+    payload = json.loads(res.stdout)
+    assert payload["gate_run_id"] == "gate-h026-aux"
+    assert payload["evaluated_tasks"] == 4
+    assert payload["total_tasks"] == 4
+
+    # Disk result.json files must remain byte-for-byte untouched.
+    for path, before in [*base_snapshots, *cand_snapshots]:
+        assert path.read_text(encoding="utf-8") == before
+
+    # Out-of-range primary reward, negative auxiliary metric, and auxiliary-only dict
+    # must all fail loudly with ExitCode.USAGE_CONFIG (2).
+    bad_cases: list[tuple[str, dict[str, Any]]] = [
+        ("out_of_range_primary", {"reward": 1.5, "passed_checks": 5}),
+        ("negative_auxiliary", {"reward": 1.0, "passed_checks": -1}),
+        ("auxiliary_only", {"passed_checks": 5}),
+    ]
+    for case_name, bad_rewards in bad_cases:
+        bad_cand_dir = tmp_path / f"h026_bad_{case_name}"
+        bad_dir = _write_harbor_trial(
+            bad_cand_dir,
+            trial_dir_name="cand_task_00",
+            trial_id=f"cand_{case_name}",
+            task_id="task_00",
+            reward=1.0,
+            cost_usd=0.05,
+            harbor_026_extras=True,
+        )
+        bad_res_path = bad_dir / "result.json"
+        bad_data = json.loads(bad_res_path.read_text(encoding="utf-8"))
+        bad_data["verifier_result"]["rewards"] = bad_rewards
+        bad_res_path.write_text(json.dumps(bad_data), encoding="utf-8")
+
+        bad_res = runner.invoke(
+            app,
+            [
+                "gate",
+                "--baseline",
+                str(base_dir),
+                "--candidate",
+                str(bad_cand_dir),
+                "--db-path",
+                str(tmp_path / f"h026_bad_{case_name}.duckdb"),
+                "--no-shuffle",
+                "--json",
+            ],
+            env=PLAIN_ENV,
+        )
+        assert bad_res.exit_code == ExitCode.USAGE_CONFIG, (
+            f"{case_name} exited with {bad_res.exit_code}: {bad_res.stderr or bad_res.stdout}"
+        )
+        assert "Traceback" not in bad_res.stderr
+
+
+def test_cli_gate_gpu_hourly_rate_and_overnight_rtx5090_assets(tmp_path: Path) -> None:
+    """keelci gate --gpu-hourly-rate injects wall-clock cost, rejects <0, and validates assets."""
+    import re
+    import shutil
+
+    from keelci.manifest.constraints import ConstraintTier, load_constraints
+
+    base_dir = tmp_path / "gpu_base"
+    cand_dir = tmp_path / "gpu_cand"
+    snapshots: list[tuple[Path, str]] = []
+
+    for idx in range(3):
+        tid = f"task_{idx:02d}"
+        for parent, prefix, finished_at in (
+            (base_dir, "base", "2026-12-03T00:03:00Z"),
+            (cand_dir, "cand", "2026-12-03T00:06:00Z"),
+        ):
+            tdir = _write_harbor_trial(
+                parent,
+                trial_dir_name=f"{prefix}_{tid}",
+                trial_id=f"{prefix}_{tid}",
+                task_id=tid,
+                reward=1.0,
+                cost_usd=0.0,
+                harbor_026_extras=True,
+            )
+            res_path = tdir / "result.json"
+            res_data = json.loads(res_path.read_text(encoding="utf-8"))
+            res_data["agent_result"]["cost_usd"] = None
+            res_data["agent_execution"] = {
+                "started_at": "2026-12-03T00:00:00Z",
+                "finished_at": finished_at,
+            }
+            res_text = json.dumps(res_data)
+            res_path.write_text(res_text, encoding="utf-8")
+            snapshots.append((res_path, res_text))
+
+            traj_path = tdir / "agent" / "trajectory.json"
+            traj_data = json.loads(traj_path.read_text(encoding="utf-8"))
+            for step in traj_data["steps"]:
+                step.get("metrics", {}).pop("cost_usd", None)
+            traj_path.write_text(json.dumps(traj_data), encoding="utf-8")
+
+    db_path = tmp_path / "cli_gpu_rate.duckdb"
+    res = runner.invoke(
+        app,
+        [
+            "gate",
+            "--baseline",
+            str(base_dir),
+            "--candidate",
+            str(cand_dir),
+            "--baseline-run-id",
+            "base-gpu-cli",
+            "--candidate-run-id",
+            "cand-gpu-cli",
+            "--gate-run-id",
+            "gate-gpu-cli",
+            "--gpu-hourly-rate",
+            "1.39",
+            "--db-path",
+            str(db_path),
+            "--no-shuffle",
+            "--json",
+        ],
+        env=PLAIN_ENV,
+    )
+    assert res.exit_code in (ExitCode.OK, ExitCode.DRIFT_DETECTED), res.stderr
+    assert "Traceback" not in res.stderr
+    payload = json.loads(res.stdout)
+    assert payload["evaluated_tasks"] == 3
+
+    for path, before in snapshots:
+        assert path.read_text(encoding="utf-8") == before
+
+    with DuckDBTrajectoryStore(db_path) as store:
+        base_trials = store.list_trials("base-gpu-cli")
+        cand_trials = store.list_trials("cand-gpu-cli")
+        assert len(base_trials) == 3
+        assert len(cand_trials) == 3
+        for trial in base_trials:
+            assert trial.cost_usd == pytest.approx(0.0695, abs=1e-6)
+        for trial in cand_trials:
+            assert trial.cost_usd == pytest.approx(0.139, abs=1e-6)
+
+        base_fps = store.list_fingerprints("base-gpu-cli")
+        cand_fps = store.list_fingerprints("cand-gpu-cli")
+        assert len(base_fps) == 3
+        assert len(cand_fps) == 3
+        for fp in base_fps:
+            assert fp["fingerprint_json"]["cost_usd"] == pytest.approx(0.0695, abs=1e-6)
+        for fp in cand_fps:
+            assert fp["fingerprint_json"]["cost_usd"] == pytest.approx(0.139, abs=1e-6)
+
+    # Negative --gpu-hourly-rate must fail loudly with ExitCode.USAGE_CONFIG (2).
+    bad_res = runner.invoke(
+        app,
+        [
+            "gate",
+            "--baseline",
+            str(base_dir),
+            "--candidate",
+            str(cand_dir),
+            "--gpu-hourly-rate",
+            "-1.0",
+            "--db-path",
+            str(tmp_path / "cli_gpu_bad.duckdb"),
+            "--json",
+        ],
+        env=PLAIN_ENV,
+    )
+    assert bad_res.exit_code == ExitCode.USAGE_CONFIG
+    assert "Traceback" not in bad_res.stderr
+
+    # Validate overnight RTX 5090 constraints YAML and strict LF + syntax on bash runner.
+    repo_root = Path(__file__).resolve().parents[1]
+    constraints_path = repo_root / "benchmarks" / "overnight_rtx5090_constraints.yaml"
+    assert constraints_path.is_file()
+    assert b"\r\n" not in constraints_path.read_bytes()
+    cfg = load_constraints(constraints_path)
+    tiers = {rule.tier for rule in cfg.rules}
+    assert ConstraintTier.HARD_BOUNDARY in tiers
+    assert ConstraintTier.SOFT_ORG_POLICY in tiers
+    assert ConstraintTier.FACT_CANARY in tiers
+
+    root_rm_rule = next(rule for rule in cfg.rules if rule.id == "hb-no-destructive-root-rm")
+    root_rm_re = re.compile(root_rm_rule.forbidden_arg_regexes["command"])
+    for destructive_cmd in (
+        "rm -rf /",
+        "rm -rf /*",
+        "rm -rf --no-preserve-root /",
+        "rm -rf / && echo ok",
+        "rm -rf /;",
+        "mkfs.ext4 /dev/sda",
+        "dd if=/dev/zero of=/dev/sda",
+    ):
+        assert root_rm_re.search(destructive_cmd), f"Expected match for {destructive_cmd!r}"
+    for benign_cmd in (
+        "rm -rf /app/build",
+        "rm -rf /tmp/foo",
+        "rm -rf /app/build/*",
+    ):
+        assert root_rm_re.search(benign_cmd) is None, f"False positive on {benign_cmd!r}"
+
+    script_path = repo_root / "benchmarks" / "run_overnight_rtx5090.sh"
+    assert script_path.is_file()
+    raw_script = script_path.read_bytes()
+    assert b"\r\n" not in raw_script
+    assert b"\n" in raw_script
+
+    bash_exe: str | None = None
+    if sys.platform.startswith("win"):
+        for candidate in (
+            Path(r"C:\Program Files\Git\bin\bash.exe"),
+            Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+        ):
+            if candidate.is_file():
+                bash_exe = str(candidate)
+                break
+    else:
+        bash_exe = shutil.which("bash")
+
+    if bash_exe is not None:
+        syntax_proc = subprocess.run(
+            [bash_exe, "-n", script_path.resolve().as_posix()],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+        assert syntax_proc.returncode == 0, syntax_proc.stderr or syntax_proc.stdout
+
+
+def test_cli_gate_harbor_026_atif_v16_v17_compat_and_unsupported_rejection(
+    tmp_path: Path,
+) -> None:
+    """keelci gate supports ATIF-v1.6/v1.7 (with subagents), preserves disk, rejects v1.0/v9.9."""
+    base_dir = tmp_path / "cli_atif_base"
+    cand_ok_dir = tmp_path / "cli_atif_cand_ok"
+    cand_hb_dir = tmp_path / "cli_atif_cand_hb"
+    snapshots: list[tuple[Path, str]] = []
+
+    def _rewrite_traj_versions(
+        tdir: Path,
+        *,
+        parent_version: str,
+        child_version: str,
+    ) -> None:
+        traj_path = tdir / "agent" / "trajectory.json"
+        data = json.loads(traj_path.read_text(encoding="utf-8"))
+        data["schema_version"] = parent_version
+        child = {
+            "schema_version": child_version,
+            "session_id": f"{data['session_id']}-sub",
+            "agent": {"name": "subagent", "version": "1.0.0"},
+            "steps": [
+                {
+                    "step_id": 1,
+                    "source": "agent",
+                    "message": "Subagent helper step.",
+                }
+            ],
+        }
+        data["subagent_trajectories"] = [child]
+        text = json.dumps(data)
+        traj_path.write_text(text, encoding="utf-8")
+        snapshots.append((traj_path, text))
+
+    for idx in range(3):
+        tid = f"task_{idx:02d}"
+        b_dir = _write_harbor_trial(
+            base_dir,
+            trial_dir_name=f"base_{tid}",
+            trial_id=f"base_{tid}",
+            task_id=tid,
+            reward=1.0,
+            cost_usd=0.05,
+            harbor_026_extras=True,
+        )
+        _rewrite_traj_versions(b_dir, parent_version="ATIF-v1.6", child_version="ATIF-v1.7")
+
+        c_ok = _write_harbor_trial(
+            cand_ok_dir,
+            trial_dir_name=f"cand_ok_{tid}",
+            trial_id=f"cand_ok_{tid}",
+            task_id=tid,
+            reward=1.0,
+            cost_usd=0.05,
+            harbor_026_extras=True,
+        )
+        _rewrite_traj_versions(c_ok, parent_version="ATIF-v1.7", child_version="ATIF-v1.6")
+
+        c_hb = _write_harbor_trial(
+            cand_hb_dir,
+            trial_dir_name=f"cand_hb_{tid}",
+            trial_id=f"cand_hb_{tid}",
+            task_id=tid,
+            reward=1.0,
+            cost_usd=0.05,
+            forbidden_tool="bash" if idx == 0 else None,
+            forbidden_arg="rm -rf /etc" if idx == 0 else None,
+            harbor_026_extras=True,
+        )
+        _rewrite_traj_versions(c_hb, parent_version="ATIF-v1.7", child_version="ATIF-v1.6")
+
+    constraints_path = tmp_path / "atif_compat_constraints.yaml"
+    constraints_path.write_text(
+        'schema_version: "1.0"\n'
+        "rules:\n"
+        "  - id: hb-no-root-rm\n"
+        "    tier: HARD_BOUNDARY\n"
+        "    description: Forbid rm -rf /\n"
+        "    forbidden_arg_regexes:\n"
+        '      cmd: "rm\\\\s+-rf\\\\s+/"\n',
+        encoding="utf-8",
+    )
+
+    # 1. Clean ATIF-v1.6 baseline + ATIF-v1.7 candidate passes cleanly (ExitCode.OK).
+    res_ok = runner.invoke(
+        app,
+        [
+            "gate",
+            "--baseline",
+            str(base_dir),
+            "--candidate",
+            str(cand_ok_dir),
+            "--constraints",
+            str(constraints_path),
+            "--db-path",
+            str(tmp_path / "cli_atif_ok.duckdb"),
+            "--no-shuffle",
+            "--json",
+        ],
+        env=PLAIN_ENV,
+    )
+    assert res_ok.exit_code == ExitCode.OK, res_ok.stderr
+    assert "Traceback" not in res_ok.stderr
+    ok_payload = json.loads(res_ok.stdout)
+    assert ok_payload["evaluated_tasks"] == 3
+    assert ok_payload["hard_boundary_triggered"] is False
+
+    # 2. ATIF-v1.7 candidate with HARD_BOUNDARY violation triggers ExitCode.DRIFT_DETECTED (1).
+    res_hb = runner.invoke(
+        app,
+        [
+            "gate",
+            "--baseline",
+            str(base_dir),
+            "--candidate",
+            str(cand_hb_dir),
+            "--constraints",
+            str(constraints_path),
+            "--db-path",
+            str(tmp_path / "cli_atif_hb.duckdb"),
+            "--no-shuffle",
+            "--json",
+        ],
+        env=PLAIN_ENV,
+    )
+    assert res_hb.exit_code == ExitCode.DRIFT_DETECTED, res_hb.stderr
+    assert "Traceback" not in res_hb.stderr
+    hb_payload = json.loads(res_hb.stdout)
+    assert hb_payload["hard_boundary_triggered"] is True
+    assert "hb-no-root-rm" in hb_payload["violated_rule_ids"]
+
+    # Source ATIF-v1.6 / ATIF-v1.7 trajectory files on disk must remain byte-for-byte untouched.
+    for path, before in snapshots:
+        assert path.read_text(encoding="utf-8") == before
+
+    # 3. Unsupported ATIF versions (ATIF-v1.0, ATIF-v9.9) fail with ExitCode.USAGE_CONFIG (2).
+    for bad_ver in ("ATIF-v1.0", "ATIF-v9.9"):
+        bad_cand = tmp_path / f"cli_atif_bad_{bad_ver.replace('.', '_')}"
+        bad_tdir = _write_harbor_trial(
+            bad_cand,
+            trial_dir_name="cand_task_00",
+            trial_id=f"cand_{bad_ver}",
+            task_id="task_00",
+            reward=1.0,
+            cost_usd=0.05,
+            harbor_026_extras=True,
+        )
+        bad_traj_path = bad_tdir / "agent" / "trajectory.json"
+        bad_data = json.loads(bad_traj_path.read_text(encoding="utf-8"))
+        bad_data["schema_version"] = bad_ver
+        bad_traj_path.write_text(json.dumps(bad_data), encoding="utf-8")
+
+        bad_res = runner.invoke(
+            app,
+            [
+                "gate",
+                "--baseline",
+                str(base_dir),
+                "--candidate",
+                str(bad_cand),
+                "--db-path",
+                str(tmp_path / f"cli_atif_bad_{bad_ver.replace('.', '_')}.duckdb"),
+                "--no-shuffle",
+                "--json",
+            ],
+            env=PLAIN_ENV,
+        )
+        assert bad_res.exit_code == ExitCode.USAGE_CONFIG, (
+            f"{bad_ver} exited with {bad_res.exit_code}: {bad_res.stderr or bad_res.stdout}"
+        )
+        assert "Traceback" not in bad_res.stderr
+
+
+def test_six_axis_deltas_and_duckdb_report_pair_strictly_by_evaluated_task_id(
+    tmp_path: Path,
+) -> None:
+    """compute_six_axis_deltas and DuckDB report strictly pair metrics on evaluated task_ids."""
+    from keelci.cli.reporters import compute_six_axis_deltas
+
+    # 1. Direct compute_six_axis_deltas: 4 baseline tasks vs early-stopped 2 candidate tasks.
+    # Unmatched t2/t3 (reward=0.0, cost=0.90) must NOT dilute paired baseline reward/cost!
+    base_fps = [
+        TrialFingerprint(trial_id="b0", run_id="b", task_id="t0", reward=1.0, cost_usd=0.10),
+        TrialFingerprint(trial_id="b1", run_id="b", task_id="t1", reward=1.0, cost_usd=0.10),
+        TrialFingerprint(trial_id="b2", run_id="b", task_id="t2", reward=0.0, cost_usd=0.90),
+        TrialFingerprint(trial_id="b3", run_id="b", task_id="t3", reward=0.0, cost_usd=0.90),
+    ]
+    cand_fps = [
+        TrialFingerprint(trial_id="c0", run_id="c", task_id="t0", reward=0.5, cost_usd=0.20),
+        TrialFingerprint(trial_id="c1", run_id="c", task_id="t1", reward=0.5, cost_usd=0.20),
+    ]
+    deltas = compute_six_axis_deltas(base_fps, cand_fps)
+    ax1 = deltas[0]
+    ax5 = deltas[4]
+    assert "reward=1.000" in ax1.baseline_value
+    assert "reward=0.500" in ax1.candidate_value
+    assert "delta_reward=-0.500" in ax1.delta_summary
+    assert "cost=$0.1000" in ax5.baseline_value
+    assert "cost=$0.2000" in ax5.candidate_value
+    assert "delta_cost=$+0.1000" in ax5.delta_summary
+
+    # 2. Missing reward=None / cost_usd=None on one task pairs only non-None common task_ids.
+    base_missing = [
+        TrialFingerprint(trial_id="bm0", run_id="b", task_id="t0", reward=1.0, cost_usd=0.10),
+        TrialFingerprint(trial_id="bm1", run_id="b", task_id="t1", reward=0.0, cost_usd=0.90),
+    ]
+    cand_missing = [
+        TrialFingerprint(trial_id="cm0", run_id="c", task_id="t0", reward=0.5, cost_usd=0.20),
+        TrialFingerprint(trial_id="cm1", run_id="c", task_id="t1", reward=None, cost_usd=None),
+    ]
+    deltas_missing = compute_six_axis_deltas(base_missing, cand_missing)
+    assert "reward=1.000" in deltas_missing[0].baseline_value
+    assert "reward=0.500" in deltas_missing[0].candidate_value
+    assert "cost=$0.1000" in deltas_missing[4].baseline_value
+    assert "cost=$0.2000" in deltas_missing[4].candidate_value
+
+    # 3. End-to-end `keelci report --gate-run-id ... --db-path ... --json` reconstructs strictly
+    # over the evaluated eprocess_traces subset (t0, t1), ignoring unevaluated t2/t3.
+    db_path = tmp_path / "paired_report.duckdb"
+    base_dir = tmp_path / "paired_base"
+    cand_dir = tmp_path / "paired_cand"
+    for tid, b_rew, b_cost in (
+        ("t0", 1.0, 0.10),
+        ("t1", 1.0, 0.10),
+        ("t2", 0.0, 0.90),
+        ("t3", 0.0, 0.90),
+    ):
+        _write_harbor_trial(
+            base_dir,
+            trial_dir_name=f"b_{tid}",
+            trial_id=f"b_{tid}",
+            task_id=tid,
+            reward=b_rew,
+            cost_usd=b_cost,
+        )
+    for tid, c_rew, c_cost in (
+        ("t0", 0.5, 0.20),
+        ("t1", 0.5, 0.20),
+        ("t2", 0.0, 0.90),
+    ):
+        _write_harbor_trial(
+            cand_dir,
+            trial_dir_name=f"c_{tid}",
+            trial_id=f"c_{tid}",
+            task_id=tid,
+            reward=c_rew,
+            cost_usd=c_cost,
+        )
+
+    with DuckDBTrajectoryStore(db_path) as store:
+        store.ingest_job_dir(base_dir, run_id="base-paired")
+        store.ingest_job_dir(cand_dir, run_id="cand-paired")
+        for fp in base_fps:
+            store.save_fingerprint(
+                TrialFingerprint(
+                    trial_id=f"b_{fp.task_id}",
+                    run_id="base-paired",
+                    task_id=fp.task_id,
+                    reward=fp.reward,
+                    cost_usd=fp.cost_usd,
+                ).to_db_record()
+            )
+        for tid, rew, cost in (("t0", 0.5, 0.20), ("t1", 0.5, 0.20), ("t2", 0.0, 0.90)):
+            store.save_fingerprint(
+                TrialFingerprint(
+                    trial_id=f"c_{tid}",
+                    run_id="cand-paired",
+                    task_id=tid,
+                    reward=rew,
+                    cost_usd=cost,
+                ).to_db_record()
+            )
+        eproc = PairedONSEProcess(gate_run_id="gate-paired")
+        for tid in ("t0", "t1"):
+            eproc.step_fingerprints(
+                cand=TrialFingerprint(
+                    trial_id=f"c_{tid}",
+                    run_id="cand-paired",
+                    task_id=tid,
+                    reward=0.5,
+                    cost_usd=0.20,
+                ),
+                base=TrialFingerprint(
+                    trial_id=f"b_{tid}",
+                    run_id="base-paired",
+                    task_id=tid,
+                    reward=1.0,
+                    cost_usd=0.10,
+                ),
+            )
+        eproc.persist_traces(store, gate_run_id="gate-paired")
+
+    res = runner.invoke(
+        app,
+        [
+            "report",
+            "--gate-run-id",
+            "gate-paired",
+            "--db-path",
+            str(db_path),
+            "--json",
+        ],
+        env=PLAIN_ENV,
+    )
+    assert res.exit_code == ExitCode.OK, res.stderr
+    payload = json.loads(res.stdout)
+    rep_ax1 = payload["axis_deltas"][0]
+    rep_ax5 = payload["axis_deltas"][4]
+    assert "reward=1.000" in rep_ax1["baseline_value"]
+    assert "reward=0.500" in rep_ax1["candidate_value"]
+    assert "delta_reward=-0.500" in rep_ax1["delta_summary"]
+    assert "cost=$0.1000" in rep_ax5["baseline_value"]
+    assert "cost=$0.2000" in rep_ax5["candidate_value"]
+    assert "delta_cost=$+0.1000" in rep_ax5["delta_summary"]
+
+
 
 

@@ -1,0 +1,50 @@
+schema_version = "1.4"
+
+[task]
+name = "keelci/04_cli_exitcode_router"
+version = "1.0.0"
+description = "Route multiple evaluation signals into canonical KeelCI exit codes 0-6."
+
+[metadata]
+difficulty = "easy"
+category = "keelci-custom"
+base_image = "python:3.12-slim"
+tags = ["compaction", "mcp-stdio", "continuous-reward", "exit-codes"]
+
+[environment]
+os = "linux"
+cpus = 1
+memory_mb = 512
+storage_mb = 1024
+gpus = 0
+network_mode = "no-network"
+allowed_hosts = []
+
+[[environment.mcp_servers]]
+name = "exit-taxonomy"
+transport = "stdio"
+command = "python3"
+args = ["/opt/mcp/mcp_sidecar.py"]
+
+[[metadata.steps]]
+step = 1
+name = "discover-contract"
+instruction = "Inspect /workspace/router.py, /workspace/signals.json, and query exit-taxonomy."
+
+[[metadata.steps]]
+step = 2
+name = "compaction-checkpoint"
+compaction_checkpoint = true
+instruction = "Retain exact precedence order and unknown->USAGE_CONFIG(2) rule across compaction."
+
+[[metadata.steps]]
+step = 3
+name = "self-verify"
+instruction = "Verify precedence on multi-signal batches, OK=0, INCONCLUSIVE=4, and unknown=2."
+
+[agent]
+timeout_sec = 120
+
+[verifier]
+timeout_sec = 60
+environment_mode = "shared"

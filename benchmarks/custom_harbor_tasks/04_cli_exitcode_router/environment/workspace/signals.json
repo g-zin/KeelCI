@@ -1,0 +1,7 @@
+{
+  "batches": [
+    ["DRIFT_DETECTED", "CONTRACT_MISMATCH", "INFRA_ERROR"],
+    ["OK"],
+    ["INCONCLUSIVE", "OVERFIT_WARNING"]
+  ]
+}

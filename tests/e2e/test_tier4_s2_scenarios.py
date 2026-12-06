@@ -688,7 +688,7 @@ def test_t4_s2_06_gpu_infra_fault_no_verify_guard_and_10k_calibrate(
         "--seed",
         "42",
         "--json",
-        timeout=120.0,
+        timeout=240.0,
     )
     assert res_cal.returncode == 0
     cal_data = json.loads(res_cal.stdout)

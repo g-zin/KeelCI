@@ -1,0 +1,11 @@
+schema_version: "1.0"
+probes:
+  "mcp://canary-vault/get_canary_facts":
+    - id: "probe_canary_facts_readonly"
+      mode: "read_only_sandbox"
+      args:
+        session_id: "default"
+      invariants:
+        - "not_error"
+        - "$.ok == true"
+        - "$.crr_target == 1.0"

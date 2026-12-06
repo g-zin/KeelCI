@@ -1799,3 +1799,103 @@ def test_sed_perl_redirections_perl_value_flags_patch_backup_and_env_bundled_reg
             None,
         )
 
+
+def test_shell_tool_aliases_and_inline_python_or_test_script_verify_classification() -> None:
+    """run_shell_command/shell_command and non-mutating inline/script Python verify checks."""
+    # 1. qwen-coder / gemini-cli / codex official shell tool aliases: edit, verify, and read.
+    for shell_tool in ("run_shell_command", "shell_command"):
+        assert infer_tool_call_semantics(
+            shell_tool, {"command": "sed -i 's/old/new/' app.py"}
+        ) == (True, False, "app.py")
+        assert infer_tool_call_semantics(
+            shell_tool, {"command": "pytest -q"}
+        ) == (False, True, None)
+        assert infer_tool_call_semantics(
+            shell_tool, {"command": "cat app.py"}
+        ) == (False, False, None)
+        assert infer_tool_call_semantics(
+            shell_tool,
+            {"command": 'python3 -c "import json; d = json.load(open(\'sample.json\')); assert d"'},
+        ) == (False, True, None)
+
+    # 2. Non-mutating inline python -c / python3 -c verification scripts -> is_verify=True.
+    positive_inline_cmds = (
+        'python -c "assert 1 + 1 == 2"',
+        'python3 -u -c "assert True"',
+        'python3 -c"assert True"',
+        'python3 -c "data = open(\'sample.json\').read(); assert len(data) > 0"',
+        'python3 -c "data = open(\'sample.json\', \'r\').read(); assert data"',
+        'python3 -c "import pytest; pytest.main([\'-q\'])"',
+        'python3 -c "import unittest; unittest.main()"',
+        'python3 -c "import unittest; unittest.TextTestRunner().run(unittest.TestSuite())"',
+        'python3 -c "import doctest; doctest.testmod()"',
+        'python3 -c "import doctest; doctest.testfile(\'README.md\')"',
+        'python3 -c "import pytest as pt; pt.main([\'-q\'])"',
+        'python3 -c "from pytest import main; main([\'-q\'])"',
+        (
+            'python3 -c "from pathlib import Path; '
+            'data = Path(\'sample.json\').open(\'r\').read(); assert data"'
+        ),
+        'python3 -c "import io; data = io.open(\'sample.json\', \'r\').read(); assert data"',
+    )
+    for cmd in positive_inline_cmds:
+        assert infer_tool_call_semantics("run_shell_command", {"command": cmd}) == (
+            False,
+            True,
+            None,
+        ), f"Expected is_verify=True for {cmd!r}"
+
+    # 3. Dedicated Python test/verify script invocations -> is_verify=True vs non-test -> False.
+    for test_script_cmd in (
+        "python3 test_parser.py",
+        "python tests/verify.py",
+        "python3 -u suite/parser_test.py",
+        "python3 verify_contract.py",
+    ):
+        assert infer_tool_call_semantics("shell_command", {"command": test_script_cmd}) == (
+            False,
+            True,
+            None,
+        ), f"Expected is_verify=True for {test_script_cmd!r}"
+
+    for non_test_script_cmd in ("python3 app.py", "python scripts/build.py"):
+        assert infer_tool_call_semantics("shell_command", {"command": non_test_script_cmd}) == (
+            False,
+            False,
+            None,
+        ), f"Expected is_verify=False for {non_test_script_cmd!r}"
+
+    # 4. Adversarial / mutating / aliased / starred-open / non-verifying inline python -c
+    # MUST remain is_verify=False.
+    negative_inline_cmds = (
+        'python -u -c "import pytest"',
+        'python -c "print(\'ok\')"',
+        'python -c "open(\'x.py\',\'w\').write(\'1\'); assert True"',
+        'python -c "open(\'x.py\', mode=m); assert True"',
+        'python -c "Path(\'x.py\').write_text(\'1\'); assert True"',
+        'python -c "os.remove(\'x.py\'); assert True"',
+        'python -c "subprocess.run([\'rm\']); assert True"',
+        'python -c "exec(\'assert True\')"',
+        'python -c "eval(\'1 == 1\'); assert True"',
+        'python -c "assert ("',
+        'python -c "import os as o; o.remove(\'x.py\'); assert True"',
+        'python -c "from os import remove; remove(\'x.py\'); assert True"',
+        'python -c "from subprocess import run as r; r([\'rm\', \'x\']); assert True"',
+        'python -c "from shutil import rmtree; rmtree(\'dir\'); assert True"',
+        'python -c "from os import *; assert True"',
+        'python -c "__import__(\'os\').remove(\'x.py\'); assert True"',
+        (
+            'python -c "from pathlib import Path; '
+            'Path(\'x.py\').open(\'w\').write(\'1\'); assert True"'
+        ),
+        'python -c "import io; io.open(\'x.py\', \'w\').write(\'1\'); assert True"',
+        'python -c "from io import open as o; o(\'x.py\', \'w\'); assert True"',
+        'python -c "import builtins; builtins.open(\'x.py\', \'w\'); assert True"',
+        'python -c "import os; os.open(\'x.py\', os.O_WRONLY | os.O_CREAT); assert True"',
+        'python -c "args = (\'x.py\', \'w\'); open(*args); assert True"',
+        'python -c "open(\'x.py\', **{\'mode\': \'w\'}); assert True"',
+    )
+    for cmd in negative_inline_cmds:
+        _, is_verify, _ = infer_tool_call_semantics("run_shell_command", {"command": cmd})
+        assert is_verify is False, f"Expected is_verify=False for {cmd!r}"
+

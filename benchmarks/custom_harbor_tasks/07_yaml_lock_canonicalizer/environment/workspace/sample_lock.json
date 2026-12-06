@@ -1,0 +1,9 @@
+{
+  "model": {"provider": "openai", "model_id": "gpt-4o", "params": {"api_key": "sk-secret-123"}},
+  "harness": {
+    "name": "keelci-default",
+    "controls": [{"id": "c_b"}, {"id": "c_a"}]
+  },
+  "tools": [{"name": "z_tool"}, {"name": "a_tool"}],
+  "environment": {"allowed_hosts": ["b.local", "a.local"]}
+}

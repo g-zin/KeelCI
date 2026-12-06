@@ -1,0 +1,30 @@
+schema_version = "1.4"
+
+[task]
+id = "tb2-10-shell-pipe-exit-fix"
+category = "shell"
+difficulty = "easy"
+description = "Fix pipefail and unquoted glob bugs in /app/scripts/backup.sh and validate zero ShellCheck warnings."
+
+[metadata]
+suite = "terminal-bench-2.0"
+version = "2.0"
+offline_mirror = true
+expected_artifact = "/app/shell_audit.json"
+
+[agent]
+timeout_sec = 240.0
+
+[verifier]
+kind = "oracle_test_suite"
+timeout_sec = 60.0
+environment_mode = "separate"
+
+[environment]
+docker_image = "keelci/tbench2-base:2.0"
+os = "linux"
+cpus = 1.0
+memory_mb = 1024
+storage_mb = 4096
+gpus = 0
+network_mode = "no-network"

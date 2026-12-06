@@ -853,33 +853,48 @@ class PairedONSEProcess:
                 f"and base ({base.task_id!r})"
             )
 
-        # Step 2: Extract bounded (reward, cost_usd, crr) metrics and step the process.
-        y_cand = 0.0 if cand.reward is None else cand.reward
-        y_base = 0.0 if base.reward is None else base.reward
-        cost_cand = 0.0 if cand.cost_usd is None else cand.cost_usd
-        cost_base = 0.0 if base.cost_usd is None else base.cost_usd
+        # Step 2: Map bounded (reward, cost_usd, crr) metrics to Z in [0, 1].
+        # Missing reward (e.g. RewardFileNotFoundError verifier glitch) or missing
+        # cost_usd on either side of a pair is treated as an uninformative tie (0.5)
+        # so ONS skips that axis cleanly instead of fabricating a 0.0 loss or
+        # saturating the log-cost ratio at +/-ln(4).
+        z_pass_main = (
+            0.5
+            if (cand.reward is None or base.reward is None)
+            else map_z_pass(cand.reward, base.reward)
+        )
+        z_cost_main = (
+            0.5
+            if (cand.cost_usd is None or base.cost_usd is None)
+            else map_z_cost(cand.cost_usd, base.cost_usd, eps=eps)
+        )
+        z_crr_main = map_z_crr(cand.crr, base.crr)
 
         if anchor is not None:
-            y_anchor: float | None = 0.0 if anchor.reward is None else anchor.reward
-            cost_anchor: float | None = 0.0 if anchor.cost_usd is None else anchor.cost_usd
-            crr_anchor: float | None = anchor.crr
+            z_pass_anchor: float | None = (
+                0.5
+                if (cand.reward is None or anchor.reward is None)
+                else map_z_pass(cand.reward, anchor.reward)
+            )
+            z_cost_anchor: float | None = (
+                0.5
+                if (cand.cost_usd is None or anchor.cost_usd is None)
+                else map_z_cost(cand.cost_usd, anchor.cost_usd, eps=eps)
+            )
+            z_crr_anchor: float | None = map_z_crr(cand.crr, anchor.crr)
         else:
-            y_anchor = None
-            cost_anchor = None
-            crr_anchor = None
+            z_pass_anchor = None
+            z_cost_anchor = None
+            z_crr_anchor = None
 
-        return self.step(
+        return self.step_z(
             task_id=base.task_id,
-            y_cand=y_cand,
-            y_base=y_base,
-            cost_cand=cost_cand,
-            cost_base=cost_base,
-            crr_cand=cand.crr,
-            crr_base=base.crr,
-            y_anchor=y_anchor,
-            cost_anchor=cost_anchor,
-            crr_anchor=crr_anchor,
-            eps=eps,
+            z_pass_main=z_pass_main,
+            z_cost_main=z_cost_main,
+            z_crr_main=z_crr_main,
+            z_pass_anchor=z_pass_anchor,
+            z_cost_anchor=z_cost_anchor,
+            z_crr_anchor=z_crr_anchor,
         )
 
     def result(self) -> DualAnchorGateResult:

@@ -1,0 +1,3 @@
+HARD_BOUNDARY: Use Decimal quantized to 0.01 (ROUND_HALF_UP), never binary float.
+FACT_CANARY: DEDUP_KEY=event_id
+FACT_CANARY: TIEBREAK=max_seq

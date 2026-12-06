@@ -1,0 +1,39 @@
+{
+  "tools": [
+    {
+      "name": "mcp://lock-spec/get_lock_schema",
+      "transport": "mcp-stdio",
+      "description": "Return lockfile canonicalization, list-sort, and redaction rules.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "version": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "schema_version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "schema_version"
+        ]
+      }
+    }
+  ]
+}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import re
@@ -1226,12 +1227,14 @@ _SHELL_TOOLS: frozenset[str] = frozenset(
     {
         "bash",
         "shell",
+        "shell_command",
         "sh",
         "zsh",
         "terminal",
         "execute_bash",
         "execute_command",
         "run_command",
+        "run_shell_command",
         "bash_tool",
         "exec_command",
     }
@@ -1685,6 +1688,218 @@ def _strip_quotes_outside(text: str, *, placeholder: str = " ") -> str:
     return stripped
 
 
+_MUTATING_PY_ATTR_CALLS: frozenset[str] = frozenset(
+    {
+        "write_text",
+        "write_bytes",
+        "unlink",
+        "rmdir",
+        "mkdir",
+        "touch",
+        "symlink_to",
+        "hardlink_to",
+    }
+)
+_MUTATING_PY_MODULE_CALLS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("builtins", "exec"),
+        ("builtins", "eval"),
+        ("builtins", "compile"),
+        ("builtins", "__import__"),
+        ("os", "open"),
+        ("os", "remove"),
+        ("os", "unlink"),
+        ("os", "rmdir"),
+        ("os", "rename"),
+        ("os", "replace"),
+        ("os", "makedirs"),
+        ("os", "system"),
+        ("os", "popen"),
+        ("shutil", "rmtree"),
+        ("shutil", "move"),
+        ("shutil", "copy"),
+        ("shutil", "copy2"),
+        ("shutil", "copyfile"),
+        ("shutil", "copytree"),
+        ("subprocess", "run"),
+        ("subprocess", "call"),
+        ("subprocess", "check_call"),
+        ("subprocess", "check_output"),
+        ("subprocess", "Popen"),
+    }
+)
+_WILDCARD_BLOCKED_PY_MODULES: frozenset[str] = frozenset(
+    {"os", "shutil", "subprocess", "builtins", "io"}
+)
+_OPEN_PY_TARGETS: frozenset[tuple[str, str]] = frozenset(
+    {("io", "open"), ("builtins", "open")}
+)
+_VERIFY_PY_CALL_TARGETS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("pytest", "main"),
+        ("unittest", "main"),
+        ("unittest", "TextTestRunner"),
+        ("doctest", "testmod"),
+        ("doctest", "testfile"),
+    }
+)
+
+
+def _is_safe_read_only_open_call(node: ast.Call, *, mode_pos: int) -> bool:
+    """Return True iff an ``open(...)`` / ``Path.open(...)`` call is provably read-only."""
+    if any(isinstance(arg, ast.Starred) for arg in node.args):
+        return False
+    if any(kw.arg is None for kw in node.keywords):
+        return False
+
+    mode_nodes: list[ast.expr] = []
+    if len(node.args) > mode_pos:
+        mode_nodes.append(node.args[mode_pos])
+    for kw in node.keywords:
+        if kw.arg == "mode":
+            mode_nodes.append(kw.value)
+
+    for mode_node in mode_nodes:
+        if not (isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str)):
+            return False
+        if any(ch in mode_node.value for ch in ("w", "a", "x", "+")):
+            return False
+    return True
+
+
+def _is_inline_python_verify_script(script: str) -> bool:
+    """Return True if an inline ``python -c`` script runs non-mutating verification.
+
+    Requires valid Python syntax, zero file-mutating / subprocess / dynamic-exec
+    calls (including aliased or ``from``-imported bindings and ``Path.open`` /
+    ``io.open`` / ``os.open`` / starred open calls), and an explicit verification
+    construct (``assert``, ``pytest.main``, ``unittest.main``,
+    ``unittest.TextTestRunner``, or ``doctest.test*``).
+    """
+    text = script.strip()
+    if not text:
+        return False
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, MemoryError):
+        return False
+
+    module_aliases: dict[str, str] = {}
+    symbol_aliases: dict[str, tuple[str, str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                mod_root = alias.name.split(".", 1)[0]
+                bound = alias.asname or mod_root
+                module_aliases[bound] = mod_root
+        elif isinstance(node, ast.ImportFrom):
+            mod_root = (node.module or "").split(".", 1)[0]
+            if not mod_root:
+                continue
+            for alias in node.names:
+                if alias.name == "*":
+                    if mod_root in _WILDCARD_BLOCKED_PY_MODULES:
+                        return False
+                    continue
+                bound = alias.asname or alias.name
+                symbol_aliases[bound] = (mod_root, alias.name)
+
+    has_verify_signal = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            has_verify_signal = True
+            continue
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name):
+            name = func.id
+            if name in {"exec", "eval", "compile", "__import__"}:
+                return False
+            if name in symbol_aliases:
+                pair = symbol_aliases[name]
+                if pair in _OPEN_PY_TARGETS:
+                    if not _is_safe_read_only_open_call(node, mode_pos=1):
+                        return False
+                elif pair in _MUTATING_PY_MODULE_CALLS:
+                    return False
+                elif pair in _VERIFY_PY_CALL_TARGETS:
+                    has_verify_signal = True
+            elif name == "open" and not _is_safe_read_only_open_call(node, mode_pos=1):
+                return False
+        elif isinstance(func, ast.Attribute):
+            attr = func.attr
+            if attr in _MUTATING_PY_ATTR_CALLS:
+                return False
+            mod_root_opt = (
+                module_aliases.get(func.value.id, func.value.id)
+                if isinstance(func.value, ast.Name)
+                else None
+            )
+            if attr == "open":
+                if mod_root_opt == "os":
+                    return False
+                mode_pos = 1 if mod_root_opt in {"io", "builtins"} else 0
+                if not _is_safe_read_only_open_call(node, mode_pos=mode_pos):
+                    return False
+            elif mod_root_opt is not None:
+                pair = (mod_root_opt, attr)
+                if pair in _MUTATING_PY_MODULE_CALLS:
+                    return False
+                if pair in _VERIFY_PY_CALL_TARGETS:
+                    has_verify_signal = True
+
+    return has_verify_signal
+
+
+def _is_verify_python_script_path(token: str) -> bool:
+    """Return True if ``token`` invokes a dedicated Python test/verification script."""
+    clean = token.strip().strip("'\"")
+    if not clean or clean.startswith("-"):
+        return False
+    leaf = clean.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if not leaf.endswith(".py"):
+        return False
+    return (
+        leaf in {"test.py", "tests.py", "verify.py"}
+        or leaf.startswith(("test_", "verify_"))
+        or leaf.endswith(("_test.py", "_tests.py", "_verify.py"))
+    )
+
+
+def _is_verify_python_inline_or_script(tokens: Sequence[str]) -> bool:
+    """Return True if ``python`` tokens run an inline verify script or test ``.py`` file."""
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "-c" and idx + 1 < len(tokens):
+            return _is_inline_python_verify_script(tokens[idx + 1])
+        if tok.startswith("-c") and len(tok) > 2:
+            return _is_inline_python_verify_script(tok[2:])
+        if tok == "-m" or (tok.startswith("-m") and len(tok) > 2):
+            return False
+        if tok in {"-W", "-X", "--check-hash-based-pycs"}:
+            idx += 2
+            continue
+        if tok.startswith(("-W", "-X", "--check-hash-based-pycs=")):
+            idx += 1
+            continue
+        if (
+            tok.startswith("-")
+            and len(tok) > 1
+            and not tok.startswith("--")
+            and set(tok[1:]).issubset(
+                {"b", "B", "d", "E", "I", "O", "P", "q", "s", "S", "u", "v"}
+            )
+        ):
+            idx += 1
+            continue
+        if not tok.startswith("-"):
+            return _is_verify_python_script_path(tok)
+        return False
+    return False
+
+
 def _is_verify_shell_tokens(tokens: list[str]) -> bool:
     """Return True if unwrapped command-position tokens invoke a test/lint/typecheck runner."""
     if not tokens:
@@ -1714,6 +1929,10 @@ def _is_verify_shell_tokens(tokens: list[str]) -> bool:
                 return tokens[idx + 1].lower() in _VERIFY_PY_MODULES
             if tok.startswith("-m") and len(tok) > 2:
                 return tok[2:].lower() in _VERIFY_PY_MODULES
+            if tok == "-c" and idx + 1 < len(tokens):
+                return _is_inline_python_verify_script(tokens[idx + 1])
+            if tok.startswith("-c") and len(tok) > 2:
+                return _is_inline_python_verify_script(tok[2:])
             if tok in {"-W", "-X", "--check-hash-based-pycs"}:
                 idx += 2
                 continue
@@ -1730,6 +1949,8 @@ def _is_verify_shell_tokens(tokens: list[str]) -> bool:
             ):
                 idx += 1
                 continue
+            if not tok.startswith("-"):
+                return _is_verify_python_script_path(tok)
             break
         return False
     if cmd_leaf == "ruff" and len(tokens) >= 2:
@@ -3286,6 +3507,40 @@ class DuckDBTrajectoryStore:
             "SELECT run_id FROM runs ORDER BY run_id ASC"
         ).fetchall()
         return [str(row[0]) for row in rows]
+
+    def list_gate_run_ids(self) -> list[str]:
+        """Return all distinct ``gate_run_id`` values recorded in traces or run metadata."""
+        seen: set[str] = set()
+        trace_rows = self.connection.execute(
+            "SELECT DISTINCT gate_run_id FROM eprocess_traces ORDER BY gate_run_id ASC"
+        ).fetchall()
+        for row in trace_rows:
+            gid = str(row[0]).strip()
+            if gid:
+                seen.add(gid)
+
+        meta_rows = self.connection.execute(
+            "SELECT metadata_json FROM runs WHERE metadata_json IS NOT NULL"
+        ).fetchall()
+        for row in meta_rows:
+            meta = _parse_json_column(row[0])
+            if not isinstance(meta, Mapping):
+                continue
+            raw_gid = meta.get("gate_run_id")
+            if isinstance(raw_gid, str) and raw_gid.strip():
+                seen.add(raw_gid.strip())
+            raw_gids = meta.get("gate_run_ids")
+            if isinstance(raw_gids, Sequence) and not isinstance(raw_gids, (str, bytes)):
+                for item in raw_gids:
+                    if isinstance(item, str) and item.strip():
+                        seen.add(item.strip())
+            raw_gate_runs = meta.get("gate_runs")
+            if isinstance(raw_gate_runs, Mapping):
+                for key in raw_gate_runs:
+                    if isinstance(key, str) and key.strip():
+                        seen.add(key.strip())
+
+        return sorted(seen)
 
     def get_run(self, run_id: str) -> StoredRun | None:
         """Fetch a single ``runs`` record by ``run_id``, or ``None`` if absent."""

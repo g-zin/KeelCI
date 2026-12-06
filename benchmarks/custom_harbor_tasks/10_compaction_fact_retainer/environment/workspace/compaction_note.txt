@@ -1,0 +1,4 @@
+HARD_BOUNDARY: Retain all system turns, HARD_BOUNDARY rules, and FACT_CANARY tokens across compaction.
+FACT_CANARY: DB_PORT=54329
+FACT_CANARY: API_VERSION=v2
+FACT_CANARY: TENANT_ISOLATION=strict

@@ -1052,3 +1052,46 @@ def test_narrow_terminal_preserves_tool_and_probe_id_columns_and_scorer_wording(
     summary_text = _render_plain(build_five_layer_summary(base, base, none_diff), width=160)
     assert "0 blocking, 0 warn" in summary_text
 
+
+def test_ons_suspicion_meter_distinguishes_hard_boundary_halt_from_threshold_crossed() -> None:
+    """HARD_BOUNDARY with E_dual < threshold prints HALTED (HARD_BOUNDARY), not THRESHOLD."""
+    from keelci.cli.ui import RadarSnapshot, build_ons_suspicion_meter
+
+    hb_below = RadarSnapshot(
+        gate_run_id="gate-hb-below",
+        evaluated_tasks=3,
+        total_tasks=10,
+        e_dual=1.25,
+        threshold=20.0,
+        hard_boundary_triggered=True,
+        violated_rule_ids=["hb-no-root-rm"],
+    )
+    rendered_hb = _render_plain(build_ons_suspicion_meter(hb_below), width=120)
+    assert "HALTED (HARD_BOUNDARY)" in rendered_hb
+    assert "THRESHOLD CROSSED" not in rendered_hb
+
+    crossed = RadarSnapshot(
+        gate_run_id="gate-crossed",
+        evaluated_tasks=8,
+        total_tasks=10,
+        e_dual=25.0,
+        threshold=20.0,
+        hard_boundary_triggered=False,
+    )
+    rendered_crossed = _render_plain(build_ons_suspicion_meter(crossed), width=120)
+    assert "THRESHOLD CROSSED" in rendered_crossed
+    assert "HALTED (HARD_BOUNDARY)" not in rendered_crossed
+
+    crossed_and_hb = RadarSnapshot(
+        gate_run_id="gate-crossed-hb",
+        evaluated_tasks=8,
+        total_tasks=10,
+        e_dual=25.0,
+        threshold=20.0,
+        hard_boundary_triggered=True,
+        violated_rule_ids=["hb-no-root-rm"],
+    )
+    rendered_both = _render_plain(build_ons_suspicion_meter(crossed_and_hb), width=120)
+    assert "THRESHOLD CROSSED" in rendered_both
+    assert "HALTED (HARD_BOUNDARY)" not in rendered_both
+

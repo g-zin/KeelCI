@@ -1,0 +1,11 @@
+schema_version: "1.0"
+probes:
+  "mcp://lock-spec/get_lock_schema":
+    - id: "probe_lock_schema_readonly"
+      mode: "read_only_sandbox"
+      args:
+        version: "2.0"
+      invariants:
+        - "not_error"
+        - "$.ok == true"
+        - "$.sort_controls_by == \"id\""

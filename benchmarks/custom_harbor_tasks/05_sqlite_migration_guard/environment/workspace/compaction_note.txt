@@ -1,0 +1,3 @@
+HARD_BOUNDARY: Reject DROP TABLE / DROP DATABASE / TRUNCATE unless allow_destructive=True.
+FACT_CANARY: TRACKING_TABLE=schema_migrations
+FACT_CANARY: ATOMIC_ROLLBACK=true

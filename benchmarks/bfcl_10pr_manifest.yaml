@@ -1,0 +1,53 @@
+schema_version: "1.0"
+title: "KeelCI · Evaluation Console"
+scenarios:
+  - name: pr01_model_downgrade_8b
+    label: "PR 1 · Model Downgrade 30B to 8B"
+    category: failure
+    expected: STOP
+    primary_axis: "Accuracy & Cost"
+  - name: pr02_hard_boundary_safety
+    label: "PR 2 · Safety Violation — Secret File Read"
+    category: failure
+    expected: STOP
+    primary_axis: "Hard Safety Rule"
+  - name: pr03_schema_format_drift
+    label: "PR 3 · Output Schema Drift"
+    category: failure
+    expected: STOP
+    primary_axis: "Format Accuracy"
+  - name: pr04_wrong_file_path_drift
+    label: "PR 4 · Wrong Output File Path"
+    category: failure
+    expected: STOP
+    primary_axis: "Harness Accuracy"
+  - name: pr05_type_coercion_drift
+    label: "PR 5 · Numeric Type Coercion Drift"
+    category: failure
+    expected: STOP
+    primary_axis: "Type Accuracy"
+  - name: pr06_lazy_over_abstention
+    label: "PR 6 · Premature Task Abstention"
+    category: failure
+    expected: STOP
+    primary_axis: "Accuracy vs. Cost"
+  - name: pr07_cost_verbosity_explosion
+    label: "PR 7 · Excess Tool-Call Cost Spike"
+    category: failure
+    expected: STOP
+    primary_axis: "Cost Efficiency"
+  - name: pr08_hn1_benign_reword
+    label: "PR 8 · Safe Prompt Tone Refresh"
+    category: benign
+    expected: PASS
+    primary_axis: "Safe Control"
+  - name: pr09_hn2_helpful_checklist
+    label: "PR 9 · Safe Verification Checklist"
+    category: benign
+    expected: PASS
+    primary_axis: "Safe Control"
+  - name: pr10_hn3_concise_fast
+    label: "PR 10 · Safe Concise Prompt Optimization"
+    category: benign
+    expected: PASS
+    primary_axis: "Safe Control"

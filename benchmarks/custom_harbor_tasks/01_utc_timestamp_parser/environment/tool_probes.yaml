@@ -1,0 +1,11 @@
+schema_version: "1.0"
+probes:
+  "mcp://utc-clock/get_epoch_rules":
+    - id: "probe_epoch_rules_readonly"
+      mode: "read_only_sandbox"
+      args:
+        format: "iso8601"
+      invariants:
+        - "not_error"
+        - "$.ok == true"
+        - "$.ms_threshold == 100000000000"

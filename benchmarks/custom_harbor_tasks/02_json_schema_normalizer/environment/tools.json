@@ -1,0 +1,39 @@
+{
+  "tools": [
+    {
+      "name": "mcp://schema-registry/get_canonical_rules",
+      "transport": "mcp-stdio",
+      "description": "Return JSON Schema canonicalization and prose-stripping rules.",
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "draft": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "sort_keys": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "ok",
+          "sort_keys"
+        ]
+      }
+    }
+  ]
+}

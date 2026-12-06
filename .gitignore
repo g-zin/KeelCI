@@ -11,15 +11,6 @@ build/
 .ruff_cache/
 .hypothesis/
 
-# Secrets & local environment
-.env
-.env.*
-*.pem
-*.key
-
-# Local design notes
-docs/
-
 # KeelCI local runtime artifacts
 .keelci/
 jobs/

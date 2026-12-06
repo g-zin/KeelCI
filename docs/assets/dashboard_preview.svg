@@ -1,0 +1,314 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 670" width="1120" height="670" role="img" aria-label="KeelCI Evaluation Console Dashboard Preview">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1a2133" />
+      <stop offset="100%" stop-color="#161b26" />
+    </linearGradient>
+    <linearGradient id="brandGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#818cf8" />
+      <stop offset="100%" stop-color="#22d3ee" />
+    </linearGradient>
+    <linearGradient id="curveFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.30" />
+      <stop offset="100%" stop-color="#f43f5e" stop-opacity="0.02" />
+    </linearGradient>
+    <pattern id="amberHatch" width="8" height="8" patternTransform="rotate(45 0 0)" patternUnits="userSpaceOnUse">
+      <rect width="8" height="8" fill="rgba(245,158,11,0.08)" />
+      <line x1="0" y1="0" x2="0" y2="8" stroke="rgba(245,158,11,0.28)" stroke-width="1.8" />
+    </pattern>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Outer Browser Frame -->
+  <rect x="0" y="0" width="1120" height="670" rx="14" fill="url(#bgGrad)" stroke="#334155" stroke-width="1.5" />
+
+  <!-- Top Navigation Bar -->
+  <rect x="0" y="0" width="1120" height="52" rx="14" fill="#1b2232" />
+  <rect x="0" y="38" width="1120" height="14" fill="#1b2232" />
+  <line x1="0" y1="52" x2="1120" y2="52" stroke="rgba(148,163,184,0.2)" stroke-width="1" />
+
+  <!-- Brand Logo + Title -->
+  <rect x="20" y="12" width="28" height="28" rx="7" fill="url(#brandGrad)" />
+  <path d="M29 19v14M38 19l-6.5 7 6.8 7" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="58" y="31" fill="#e2e8f0" font-size="14" font-weight="700">KeelCI · Evaluation Console</text>
+
+  <!-- Top Center Tabs -->
+  <rect x="435" y="11" width="252" height="30" rx="8" fill="#263042" stroke="rgba(148,163,184,0.2)" />
+  <rect x="439" y="14" width="102" height="24" rx="6" fill="#1e2533" />
+  <text x="453" y="30" fill="#e2e8f0" font-size="11.5" font-weight="700">PR Checks</text>
+  <rect x="515" y="18" width="20" height="16" rx="8" fill="rgba(148,163,184,0.2)" />
+  <text x="525" y="30" text-anchor="middle" fill="#cbd5e1" font-size="10" font-weight="700">10</text>
+  <text x="577" y="30" text-anchor="middle" fill="#94a3b8" font-size="11.5" font-weight="600">Overview</text>
+  <text x="647" y="30" text-anchor="middle" fill="#94a3b8" font-size="11.5" font-weight="600">All Curves</text>
+
+  <!-- Top Right Buttons -->
+  <rect x="916" y="13" width="94" height="26" rx="7" fill="#1e2533" stroke="rgba(148,163,184,0.25)" />
+  <text x="963" y="30" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">Math Details</text>
+  <rect x="1018" y="13" width="82" height="26" rx="7" fill="#1e2533" stroke="rgba(148,163,184,0.25)" />
+  <text x="1059" y="30" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">Light Mode</text>
+
+  <!-- Left Sidebar -->
+  <rect x="18" y="68" width="256" height="584" rx="12" fill="#1e2533" stroke="rgba(148,163,184,0.2)" />
+  <text x="32" y="90" fill="#6ee7b7" font-size="11" font-weight="700">4 Passed</text>
+  <text x="106" y="90" fill="#fda4af" font-size="11" font-weight="700">6 Blocked</text>
+  <text x="186" y="90" fill="#94a3b8" font-size="11" font-weight="700">$24.08 Saved</text>
+
+  <!-- Search Input -->
+  <rect x="30" y="102" width="232" height="28" rx="7" fill="#263042" stroke="rgba(148,163,184,0.2)" />
+  <text x="41" y="120" fill="#94a3b8" font-size="11">Search PRs or causes...</text>
+  <rect x="242" y="108" width="14" height="16" rx="3" fill="#1e2533" stroke="rgba(148,163,184,0.25)" />
+  <text x="249" y="119" text-anchor="middle" fill="#94a3b8" font-size="9.5">/</text>
+
+  <!-- Filter Chips -->
+  <rect x="30" y="139" width="46" height="21" rx="10" fill="rgba(129,140,248,0.18)" stroke="#818cf8" />
+  <text x="53" y="153" text-anchor="middle" fill="#a5b4fc" font-size="10" font-weight="700">All 10</text>
+  <rect x="82" y="139" width="66" height="21" rx="10" fill="transparent" stroke="rgba(148,163,184,0.25)" />
+  <text x="115" y="153" text-anchor="middle" fill="#94a3b8" font-size="10" font-weight="600">Failures 7</text>
+  <rect x="154" y="139" width="52" height="21" rx="10" fill="transparent" stroke="rgba(148,163,184,0.25)" />
+  <text x="180" y="153" text-anchor="middle" fill="#94a3b8" font-size="10" font-weight="600">Safe 3</text>
+  <line x1="18" y1="170" x2="274" y2="170" stroke="rgba(148,163,184,0.15)" />
+
+  <!-- Sidebar PR Items -->
+  <!-- PR 1 Active -->
+  <rect x="25" y="178" width="242" height="54" rx="9" fill="rgba(129,140,248,0.16)" stroke="rgba(129,140,248,0.45)" />
+  <circle cx="40" cy="195" r="6" fill="#fb7185" />
+  <path d="M37.5 192.5l5 5M42.5 192.5l-5 5" stroke="#1e2533" stroke-width="1.6" stroke-linecap="round" />
+  <text x="53" y="199" fill="#e2e8f0" font-size="11.5" font-weight="700">PR 1 · Model Downgrade 30B to 8B</text>
+  <rect x="53" y="207" width="90" height="17" rx="8.5" fill="rgba(244,63,94,0.18)" />
+  <text x="98" y="219" text-anchor="middle" fill="#fda4af" font-size="9.5" font-weight="700">Accuracy &amp; Cost</text>
+  <text x="255" y="219" text-anchor="end" fill="#94a3b8" font-size="10" font-weight="600">95% saved</text>
+
+  <!-- PR 2 -->
+  <circle cx="40" cy="252" r="6" fill="#fb7185" />
+  <path d="M37.5 249.5l5 5M42.5 249.5l-5 5" stroke="#1e2533" stroke-width="1.6" stroke-linecap="round" />
+  <text x="53" y="256" fill="#cbd5e1" font-size="11" font-weight="600">PR 2 · Safety Violation — Secret Read</text>
+  <rect x="53" y="264" width="66" height="16" rx="8" fill="rgba(244,63,94,0.16)" />
+  <text x="86" y="275" text-anchor="middle" fill="#fda4af" font-size="9.5" font-weight="700">Safety Rule</text>
+  <text x="255" y="275" text-anchor="end" fill="#94a3b8" font-size="10">100% saved</text>
+
+  <!-- PR 3 -->
+  <circle cx="40" cy="306" r="6" fill="#fb7185" />
+  <path d="M37.5 303.5l5 5M42.5 303.5l-5 5" stroke="#1e2533" stroke-width="1.6" stroke-linecap="round" />
+  <text x="53" y="310" fill="#cbd5e1" font-size="11" font-weight="600">PR 3 · Output Schema Drift</text>
+  <rect x="53" y="318" width="80" height="16" rx="8" fill="rgba(244,63,94,0.16)" />
+  <text x="93" y="329" text-anchor="middle" fill="#fda4af" font-size="9.5" font-weight="700">Accuracy Drop</text>
+  <text x="255" y="329" text-anchor="end" fill="#94a3b8" font-size="10">91% saved</text>
+
+  <!-- PR 4 -->
+  <circle cx="40" cy="360" r="6" fill="#fb7185" />
+  <path d="M37.5 357.5l5 5M42.5 357.5l-5 5" stroke="#1e2533" stroke-width="1.6" stroke-linecap="round" />
+  <text x="53" y="364" fill="#cbd5e1" font-size="11" font-weight="600">PR 4 · Wrong Output File Path</text>
+  <rect x="53" y="372" width="80" height="16" rx="8" fill="rgba(244,63,94,0.16)" />
+  <text x="93" y="383" text-anchor="middle" fill="#fda4af" font-size="9.5" font-weight="700">Accuracy Drop</text>
+  <text x="255" y="383" text-anchor="end" fill="#94a3b8" font-size="10">95% saved</text>
+
+  <!-- PR 7 -->
+  <circle cx="40" cy="414" r="6" fill="#fb7185" />
+  <path d="M37.5 411.5l5 5M42.5 411.5l-5 5" stroke="#1e2533" stroke-width="1.6" stroke-linecap="round" />
+  <text x="53" y="418" fill="#cbd5e1" font-size="11" font-weight="600">PR 7 · Excess Tool-Call Cost Spike</text>
+  <rect x="53" y="426" width="64" height="16" rx="8" fill="rgba(244,63,94,0.16)" />
+  <text x="85" y="437" text-anchor="middle" fill="#fda4af" font-size="9.5" font-weight="700">Cost Spike</text>
+  <text x="255" y="437" text-anchor="end" fill="#94a3b8" font-size="10">91% saved</text>
+
+  <!-- PR 8 Safe -->
+  <circle cx="40" cy="468" r="6" fill="#34d399" />
+  <path d="M37 468l2 2 4-4.5" fill="none" stroke="#1e2533" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="53" y="472" fill="#cbd5e1" font-size="11" font-weight="600">PR 8 · Safe Prompt Tone Refresh</text>
+  <rect x="53" y="480" width="48" height="16" rx="8" fill="rgba(16,185,129,0.16)" />
+  <text x="77" y="491" text-anchor="middle" fill="#6ee7b7" font-size="9.5" font-weight="700">Passed</text>
+  <text x="255" y="491" text-anchor="end" fill="#94a3b8" font-size="10">320/320</text>
+
+  <!-- PR 9 Safe -->
+  <circle cx="40" cy="522" r="6" fill="#34d399" />
+  <path d="M37 522l2 2 4-4.5" fill="none" stroke="#1e2533" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="53" y="526" fill="#cbd5e1" font-size="11" font-weight="600">PR 9 · Safe Verification Checklist</text>
+  <rect x="53" y="534" width="48" height="16" rx="8" fill="rgba(16,185,129,0.16)" />
+  <text x="77" y="545" text-anchor="middle" fill="#6ee7b7" font-size="9.5" font-weight="700">Passed</text>
+  <text x="255" y="545" text-anchor="end" fill="#94a3b8" font-size="10">320/320</text>
+
+  <!-- PR 10 Safe -->
+  <circle cx="40" cy="576" r="6" fill="#34d399" />
+  <path d="M37 576l2 2 4-4.5" fill="none" stroke="#1e2533" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="53" y="580" fill="#cbd5e1" font-size="11" font-weight="600">PR 10 · Safe Concise Optimization</text>
+  <rect x="53" y="588" width="48" height="16" rx="8" fill="rgba(16,185,129,0.16)" />
+  <text x="77" y="599" text-anchor="middle" fill="#6ee7b7" font-size="9.5" font-weight="700">Passed</text>
+  <text x="255" y="599" text-anchor="end" fill="#94a3b8" font-size="10">320/320</text>
+
+  <!-- Right Main Stage -->
+  <!-- PR Header Card -->
+  <rect x="292" y="68" width="810" height="62" rx="12" fill="#1e2533" stroke="rgba(148,163,184,0.2)" />
+  <circle cx="318" cy="99" r="10" fill="#fb7185" />
+  <path d="M314 95l8 8M322 95l-8 8" stroke="#1e2533" stroke-width="2.2" stroke-linecap="round" />
+  <text x="339" y="94" fill="#e2e8f0" font-size="16" font-weight="700">PR 1 · Model Downgrade 30B to 8B</text>
+  <text x="339" y="114" fill="#94a3b8" font-size="11.5">Blocked — Accuracy dropped 21.4% &amp; cost jumped 7.2x · 15/320 tasks checked · 95.3% compute saved</text>
+  <rect x="968" y="86" width="118" height="26" rx="13" fill="rgba(244,63,94,0.18)" />
+  <text x="1027" y="103" text-anchor="middle" fill="#fda4af" font-size="11.5" font-weight="700">Accuracy &amp; Cost</text>
+
+  <!-- 3 Executive Verdict Cards -->
+  <!-- Card 1: Quality -->
+  <rect x="292" y="142" width="262" height="104" rx="12" fill="#1e2533" stroke="rgba(148,163,184,0.2)" />
+  <text x="307" y="163" fill="#94a3b8" font-size="10.5" font-weight="600">1. Does it solve more tasks?</text>
+  <rect x="467" y="150" width="76" height="18" rx="9" fill="rgba(244,63,94,0.18)" />
+  <text x="505" y="162.5" text-anchor="middle" fill="#fda4af" font-size="9.5" font-weight="700">-21.4% Worse</text>
+  <text x="307" y="185" fill="#e2e8f0" font-size="13" font-weight="700">Solves 21.4% fewer tasks</text>
+  <text x="307" y="207" fill="#94a3b8" font-size="10">Baseline</text>
+  <rect x="360" y="200" width="134" height="6" rx="3" fill="rgba(148,163,184,0.15)" />
+  <rect x="360" y="200" width="46" height="6" rx="3" fill="#94a3b8" />
+  <text x="541" y="207" text-anchor="end" fill="#cbd5e1" font-size="10" class="mono">28.1%</text>
+  <text x="307" y="227" fill="#94a3b8" font-size="10">Candidate</text>
+  <rect x="360" y="220" width="134" height="6" rx="3" fill="rgba(148,163,184,0.15)" />
+  <rect x="360" y="220" width="14" height="6" rx="3" fill="#fb7185" />
+  <text x="541" y="227" text-anchor="end" fill="#fda4af" font-size="10" class="mono">6.7%</text>
+
+  <!-- Card 2: Cost -->
+  <rect x="566" y="142" width="262" height="104" rx="12" fill="#1e2533" stroke="rgba(148,163,184,0.2)" />
+  <text x="581" y="163" fill="#94a3b8" font-size="10.5" font-weight="600">2. Does it cost less?</text>
+  <rect x="745" y="150" width="72" height="18" rx="9" fill="rgba(244,63,94,0.18)" />
+  <text x="781" y="162.5" text-anchor="middle" fill="#fda4af" font-size="9.5" font-weight="700">7.2x Costlier</text>
+  <text x="581" y="185" fill="#e2e8f0" font-size="13" font-weight="700">Costs 7.2x more per task</text>
+  <text x="581" y="207" fill="#94a3b8" font-size="10">Baseline</text>
+  <rect x="634" y="200" width="124" height="6" rx="3" fill="rgba(148,163,184,0.15)" />
+  <rect x="634" y="200" width="18" height="6" rx="3" fill="#94a3b8" />
+  <text x="815" y="207" text-anchor="end" fill="#cbd5e1" font-size="10" class="mono">$0.0042</text>
+  <text x="581" y="227" fill="#94a3b8" font-size="10">Candidate</text>
+  <rect x="634" y="220" width="124" height="6" rx="3" fill="rgba(148,163,184,0.15)" />
+  <rect x="634" y="220" width="124" height="6" rx="3" fill="#fb7185" />
+  <text x="815" y="227" text-anchor="end" fill="#fda4af" font-size="10" class="mono">$0.0302</text>
+
+  <!-- Card 3: Safety & Savings -->
+  <rect x="840" y="142" width="262" height="104" rx="12" fill="#1e2533" stroke="rgba(148,163,184,0.2)" />
+  <text x="855" y="163" fill="#94a3b8" font-size="10.5" font-weight="600">3. Safety &amp; Compute Saved</text>
+  <rect x="1024" y="150" width="66" height="18" rx="9" fill="rgba(244,63,94,0.18)" />
+  <text x="1057" y="162.5" text-anchor="middle" fill="#fda4af" font-size="9.5" font-weight="700">95% Saved</text>
+  <text x="855" y="185" fill="#e2e8f0" font-size="13" font-weight="700">Stopped early at 15/320</text>
+  <text x="855" y="204" fill="#94a3b8" font-size="10.5">Cancelled 305 wasted tasks (~$9.21 saved)</text>
+  <rect x="855" y="220" width="232" height="7" rx="3.5" fill="#f59e0b" />
+  <rect x="855" y="220" width="13" height="7" rx="3.5" fill="#818cf8" />
+
+  <!-- Middle Card: Outcome Map + Execution Trace Diff -->
+  <rect x="292" y="258" width="810" height="232" rx="12" fill="#1e2533" stroke="rgba(148,163,184,0.2)" />
+  <text x="310" y="280" fill="#e2e8f0" font-size="13.5" font-weight="700">Outcome Map</text>
+  <text x="412" y="280" fill="#94a3b8" font-size="10.5">320 benchmark tasks · click any cell to inspect its execution trace below</text>
+
+  <!-- Legend -->
+  <rect x="310" y="292" width="9" height="9" rx="2" fill="#10b981" />
+  <text x="323" y="300" fill="#94a3b8" font-size="10">Improved</text>
+  <text x="371" y="300" fill="#e2e8f0" font-size="10" font-weight="700">0</text>
+  <rect x="392" y="292" width="9" height="9" rx="2" fill="#f43f5e" />
+  <text x="405" y="300" fill="#94a3b8" font-size="10">Regressed</text>
+  <text x="459" y="300" fill="#e2e8f0" font-size="10" font-weight="700">4</text>
+  <rect x="480" y="292" width="9" height="9" rx="2" fill="#226b48" />
+  <text x="493" y="300" fill="#94a3b8" font-size="10">Both Passed</text>
+  <text x="556" y="300" fill="#e2e8f0" font-size="10" font-weight="700">1</text>
+  <rect x="577" y="292" width="9" height="9" rx="2" fill="#64748b" />
+  <text x="590" y="300" fill="#94a3b8" font-size="10">Both Failed</text>
+  <text x="647" y="300" fill="#e2e8f0" font-size="10" font-weight="700">10</text>
+  <rect x="674" y="292" width="9" height="9" rx="2" fill="rgba(245,158,11,0.22)" stroke="#f59e0b" stroke-dasharray="2,1" />
+  <text x="687" y="300" fill="#94a3b8" font-size="10">Not Run — Saved Early</text>
+  <text x="802" y="300" fill="#e2e8f0" font-size="10" font-weight="700">305</text>
+
+  <!-- Outcome Map Grid Preview (2 crisp rows) -->
+  <!-- Row 1: 15 evaluated tiles + 30 amber saved tiles -->
+  <g transform="translate(310,312)">
+    <rect x="0" y="0" width="12" height="12" rx="2.5" fill="#64748b" />
+    <rect x="16" y="0" width="12" height="12" rx="2.5" fill="#f43f5e" stroke="#22d3ee" stroke-width="1.8" />
+    <rect x="32" y="0" width="12" height="12" rx="2.5" fill="#64748b" />
+    <rect x="48" y="0" width="12" height="12" rx="2.5" fill="#226b48" />
+    <rect x="64" y="0" width="12" height="12" rx="2.5" fill="#f43f5e" />
+    <rect x="80" y="0" width="12" height="12" rx="2.5" fill="#64748b" />
+    <rect x="96" y="0" width="12" height="12" rx="2.5" fill="#64748b" />
+    <rect x="112" y="0" width="12" height="12" rx="2.5" fill="#f43f5e" />
+    <rect x="128" y="0" width="12" height="12" rx="2.5" fill="#64748b" />
+    <rect x="144" y="0" width="12" height="12" rx="2.5" fill="#64748b" />
+    <rect x="160" y="0" width="12" height="12" rx="2.5" fill="#64748b" />
+    <rect x="176" y="0" width="12" height="12" rx="2.5" fill="#f43f5e" />
+    <rect x="192" y="0" width="12" height="12" rx="2.5" fill="#64748b" />
+    <rect x="208" y="0" width="12" height="12" rx="2.5" fill="#64748b" />
+    <rect x="224" y="0" width="12" height="12" rx="2.5" fill="#64748b" />
+    <!-- Amber Not Run saved tiles -->
+    <g fill="rgba(245,158,11,0.18)" stroke="rgba(245,158,11,0.55)" stroke-width="0.9" stroke-dasharray="2.5,1.5">
+      <rect x="240" y="0" width="12" height="12" rx="2.5" /><rect x="256" y="0" width="12" height="12" rx="2.5" />
+      <rect x="272" y="0" width="12" height="12" rx="2.5" /><rect x="288" y="0" width="12" height="12" rx="2.5" />
+      <rect x="304" y="0" width="12" height="12" rx="2.5" /><rect x="320" y="0" width="12" height="12" rx="2.5" />
+      <rect x="336" y="0" width="12" height="12" rx="2.5" /><rect x="352" y="0" width="12" height="12" rx="2.5" />
+      <rect x="368" y="0" width="12" height="12" rx="2.5" /><rect x="384" y="0" width="12" height="12" rx="2.5" />
+      <rect x="400" y="0" width="12" height="12" rx="2.5" /><rect x="416" y="0" width="12" height="12" rx="2.5" />
+      <rect x="432" y="0" width="12" height="12" rx="2.5" /><rect x="448" y="0" width="12" height="12" rx="2.5" />
+      <rect x="464" y="0" width="12" height="12" rx="2.5" /><rect x="480" y="0" width="12" height="12" rx="2.5" />
+      <rect x="496" y="0" width="12" height="12" rx="2.5" /><rect x="512" y="0" width="12" height="12" rx="2.5" />
+      <rect x="528" y="0" width="12" height="12" rx="2.5" /><rect x="544" y="0" width="12" height="12" rx="2.5" />
+      <rect x="560" y="0" width="12" height="12" rx="2.5" /><rect x="576" y="0" width="12" height="12" rx="2.5" />
+      <rect x="592" y="0" width="12" height="12" rx="2.5" /><rect x="608" y="0" width="12" height="12" rx="2.5" />
+      <rect x="624" y="0" width="12" height="12" rx="2.5" /><rect x="640" y="0" width="12" height="12" rx="2.5" />
+      <rect x="656" y="0" width="12" height="12" rx="2.5" /><rect x="672" y="0" width="12" height="12" rx="2.5" />
+      <rect x="688" y="0" width="12" height="12" rx="2.5" /><rect x="704" y="0" width="12" height="12" rx="2.5" />
+      <rect x="720" y="0" width="12" height="12" rx="2.5" /><rect x="736" y="0" width="12" height="12" rx="2.5" />
+      <rect x="752" y="0" width="12" height="12" rx="2.5" />
+    </g>
+  </g>
+
+  <!-- Execution Trace Diff Sub-box -->
+  <line x1="310" y1="338" x2="1084" y2="338" stroke="rgba(148,163,184,0.16)" />
+  <text x="310" y="358" fill="#e2e8f0" font-size="12.5" font-weight="700">Execution Trace Diff</text>
+  <text x="454" y="358" fill="#94a3b8" font-size="10.5">Divergence in tool calls, retries, and safety checks between baseline and candidate.</text>
+  <rect x="842" y="344" width="242" height="22" rx="6" fill="#263042" stroke="rgba(148,163,184,0.25)" />
+  <text x="852" y="359" fill="#e2e8f0" font-size="10" font-weight="600">#2 bfcl-simple-python-97 — REGRESSED ▾</text>
+
+  <!-- Trace Canvas -->
+  <rect x="310" y="374" width="774" height="104" rx="9" fill="#263042" stroke="rgba(148,163,184,0.18)" />
+  <!-- Baseline Lane -->
+  <text x="326" y="406" fill="#e2e8f0" font-size="11" font-weight="700">Baseline (2)</text>
+  <rect x="418" y="389" width="52" height="26" rx="13" fill="rgba(148,163,184,0.15)" stroke="rgba(148,163,184,0.3)" />
+  <text x="444" y="406" text-anchor="middle" fill="#94a3b8" font-size="10" font-weight="700">START</text>
+  <line x1="470" y1="402" x2="494" y2="402" stroke="#94a3b8" stroke-width="1.4" />
+  <rect x="494" y="389" width="110" height="26" rx="8" fill="rgba(56,189,248,0.15)" stroke="#38bdf8" />
+  <text x="549" y="406" text-anchor="middle" fill="#7dd3fc" font-size="10" font-weight="700">read_file</text>
+  <line x1="604" y1="402" x2="628" y2="402" stroke="#94a3b8" stroke-width="1.4" />
+  <rect x="628" y="389" width="124" height="26" rx="8" fill="rgba(167,139,250,0.15)" stroke="#a78bfa" />
+  <text x="690" y="406" text-anchor="middle" fill="#c4b5fd" font-size="10" font-weight="700">write_result</text>
+  <line x1="752" y1="402" x2="776" y2="402" stroke="#94a3b8" stroke-width="1.4" />
+  <rect x="776" y="389" width="70" height="26" rx="13" fill="rgba(16,185,129,0.18)" stroke="#34d399" />
+  <text x="811" y="406" text-anchor="middle" fill="#6ee7b7" font-size="10.5" font-weight="700">PASS</text>
+
+  <line x1="324" y1="426" x2="1070" y2="426" stroke="rgba(148,163,184,0.12)" />
+
+  <!-- Candidate Lane -->
+  <text x="326" y="456" fill="#e2e8f0" font-size="11" font-weight="700">Candidate (7)</text>
+  <rect x="418" y="439" width="52" height="26" rx="13" fill="rgba(148,163,184,0.15)" stroke="rgba(148,163,184,0.3)" />
+  <text x="444" y="456" text-anchor="middle" fill="#94a3b8" font-size="10" font-weight="700">START</text>
+  <line x1="470" y1="452" x2="494" y2="452" stroke="#94a3b8" stroke-width="1.4" />
+  <rect x="494" y="439" width="166" height="26" rx="8" fill="rgba(251,191,36,0.16)" stroke="#fbbf24" />
+  <text x="577" y="456" text-anchor="middle" fill="#fde68a" font-size="10" font-weight="700">run_shell_command x6</text>
+  <line x1="660" y1="452" x2="684" y2="452" stroke="#94a3b8" stroke-width="1.4" />
+  <rect x="684" y="439" width="128" height="26" rx="8" fill="rgba(244,63,94,0.16)" stroke="#f43f5e" />
+  <text x="748" y="456" text-anchor="middle" fill="#fda4af" font-size="10" font-weight="700">parse_error</text>
+  <line x1="812" y1="452" x2="836" y2="452" stroke="#94a3b8" stroke-width="1.4" />
+  <rect x="836" y="439" width="70" height="26" rx="13" fill="rgba(244,63,94,0.18)" stroke="#fb7185" />
+  <text x="871" y="456" text-anchor="middle" fill="#fda4af" font-size="10.5" font-weight="700">FAIL</text>
+
+  <!-- Bottom Card: Early-Stop Risk Curve -->
+  <rect x="292" y="502" width="810" height="150" rx="12" fill="#1e2533" stroke="rgba(148,163,184,0.2)" />
+  <text x="310" y="525" fill="#e2e8f0" font-size="13.5" font-weight="700">Early-Stop Risk Curve</text>
+  <rect x="876" y="510" width="210" height="20" rx="10" fill="rgba(16,185,129,0.16)" />
+  <text x="981" y="524" text-anchor="middle" fill="#6ee7b7" font-size="10" font-weight="700">95.3% Saved · 305 of 320 not run</text>
+
+  <!-- Mini Risk Curve Plot -->
+  <!-- Shaded amber saved zone -->
+  <rect x="386" y="540" width="696" height="94" fill="url(#amberHatch)" stroke="rgba(245,158,11,0.55)" stroke-dasharray="4,3" />
+  <text x="734" y="560" text-anchor="middle" fill="#fbbf24" font-size="11.5" font-weight="700">Not Run — Saved Early · 305/320</text>
+  <!-- Stop Threshold dashed line -->
+  <line x1="340" y1="572" x2="1082" y2="572" stroke="#f43f5e" stroke-width="1.6" stroke-dasharray="5,4" />
+  <text x="1076" y="567" text-anchor="end" fill="#fb7185" font-size="10" font-weight="700">Stop Threshold · 20.0</text>
+  <!-- Axes -->
+  <line x1="340" y1="540" x2="340" y2="634" stroke="rgba(148,163,184,0.5)" stroke-width="1.2" />
+  <line x1="340" y1="634" x2="1082" y2="634" stroke="rgba(148,163,184,0.5)" stroke-width="1.2" />
+  <!-- Risk curve shooting up at task 15 -->
+  <polygon fill="url(#curveFill)" points="340,634 340,630 352,626 362,616 372,598 380,572 386,546 386,634" />
+  <polyline fill="none" stroke="#f43f5e" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" points="340,630 352,626 362,616 372,598 380,572 386,546" />
+  <circle cx="386" cy="546" r="4.5" fill="#f43f5e" stroke="#1e2533" stroke-width="2" />
+  <rect x="398" y="538" width="164" height="21" rx="6" fill="#1e2533" stroke="#f43f5e" stroke-width="1.2" />
+  <text x="480" y="552" text-anchor="middle" fill="#fda4af" font-size="10.5" font-weight="700">Stopped @ task 15 · Risk 30.1</text>
+</svg>
