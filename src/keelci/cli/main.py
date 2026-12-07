@@ -2159,6 +2159,7 @@ def gate(
                     "hard_boundary_triggered": hard_boundary_triggered,
                     "evaluated_tasks": len(evaluated_cand_fps),
                     "total_tasks": total_tasks,
+                    "completed": skipped_cand_incomplete == 0,
                 }
                 merged_meta["gate_runs"] = gate_runs_map
                 store.connection.execute(
@@ -3108,12 +3109,34 @@ def _reconstruct_report_from_duckdb(
     ):
         reconstructed_pi_order.append(stop_task_id)
 
+    rec_completed: bool | None = None
+    if recorded_gate_meta is not None and isinstance(recorded_gate_meta.get("completed"), bool):
+        rec_completed = recorded_gate_meta["completed"]
+
+    interrupted_run = (
+        not infra_err
+        and not stopped_early
+        and (
+            rec_completed is False
+            or (
+                rec_completed is None
+                and total_tasks > 0
+                and evaluated_tasks < total_tasks
+            )
+        )
+    )
+
     if infra_err:
         exit_code = int(ExitCode.INFRA_ERROR)
     elif stopped_early:
         exit_code = int(ExitCode.DRIFT_DETECTED)
-    elif evaluated_tasks == 0:
+    elif evaluated_tasks == 0 or interrupted_run:
         exit_code = int(ExitCode.INCONCLUSIVE)
+        if interrupted_run and stop_reason is None:
+            stop_reason = (
+                f"Interrupted run: {evaluated_tasks}/{total_tasks} tasks finished "
+                "before evaluation completed"
+            )
     else:
         exit_code = int(ExitCode.OK)
 

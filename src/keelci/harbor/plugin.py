@@ -43,6 +43,7 @@ from keelci.core.atif import (
     ATIFValidationError,
     DuckDBTrajectoryStore,
     StoredTrial,
+    TrialResult,
     load_atif_trajectory,
 )
 from keelci.manifest.constraints import (
@@ -786,6 +787,45 @@ def _resolve_job_dir_run_id(staged_job_dir: Path, run_id: str | None) -> str:
     return staged_job_dir.resolve().name
 
 
+def _inspect_exception_without_trajectory(
+    trial_dir: Path,
+    *,
+    gpu_hourly_rate_usd: float | None = None,
+) -> str | None:
+    """Return the Harbor exception type if ``trial_dir`` aborted without ``trajectory.json``.
+
+    Strictly validates ``result.json`` (including finite JSON and ``TrialResult`` schema
+    after Harbor 0.26.0 compat normalization) so corrupt or non-exception trials without
+    ``trajectory.json`` still fail loudly with ``ATIFValidationError``.
+    """
+    result_path = trial_dir / "result.json"
+    if not result_path.is_file():
+        return None
+    try:
+        raw_text = result_path.read_text(encoding="utf-8")
+        raw_obj = json.loads(raw_text, parse_constant=_reject_non_finite_json)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(raw_obj, Mapping):
+        return None
+
+    exc_type, _ = _extract_exception_details_from_result_obj(raw_obj)
+    if exc_type is None:
+        return None
+
+    normalized, _ = normalize_harbor_result_payload(
+        raw_obj,
+        gpu_hourly_rate_usd=gpu_hourly_rate_usd,
+    )
+    try:
+        TrialResult.model_validate(normalized)
+    except ValidationError as exc:
+        raise ATIFValidationError(
+            f"Invalid Harbor exception result.json in {result_path}: {exc}"
+        ) from exc
+    return exc_type
+
+
 def _ingest_job_dir_compat(
     store: DuckDBTrajectoryStore,
     job_dir: Path,
@@ -809,20 +849,50 @@ def _ingest_job_dir_compat(
         for entry in sorted(job_dir.iterdir(), key=lambda p: p.name)
         if entry.is_dir() and not entry.name.startswith(".") and entry.name != "__pycache__"
     ]
+    complete_trial_dirs: list[Path] = []
+    skipped_exception_trials: list[tuple[str, str]] = []
     normalized_by_trial: dict[str, dict[str, Any] | None] = {}
     normalized_traj_by_trial: dict[str, dict[str, Any] | None] = {}
     any_changed = False
     for trial_dir in trial_dirs:
+        traj_path = _resolve_trial_trajectory_path(trial_dir)
+        if traj_path is None:
+            exc_type = _inspect_exception_without_trajectory(
+                trial_dir,
+                gpu_hourly_rate_usd=gpu_hourly_rate_usd,
+            )
+            if exc_type is not None:
+                skipped_exception_trials.append((trial_dir.name, exc_type))
+                continue
+
+        complete_trial_dirs.append(trial_dir)
         normalized, changed = _try_normalize_trial_result_file(
             trial_dir / "result.json",
             gpu_hourly_rate_usd=gpu_hourly_rate_usd,
         )
-        norm_traj, traj_changed = _try_normalize_trajectory_file(
-            _resolve_trial_trajectory_path(trial_dir)
-        )
+        norm_traj, traj_changed = _try_normalize_trajectory_file(traj_path)
         normalized_by_trial[trial_dir.name] = normalized if changed else None
         normalized_traj_by_trial[trial_dir.name] = norm_traj if traj_changed else None
         any_changed = any_changed or changed or traj_changed
+
+    if skipped_exception_trials:
+        preview = ", ".join(
+            f"{name}:{exc}" for name, exc in skipped_exception_trials[:5]
+        )
+        if len(skipped_exception_trials) > 5:
+            preview = f"{preview}, ..."
+        logger.warning(
+            "KeelCI: skipping %d Harbor exception trial(s) without trajectory.json in %s (%s)",
+            len(skipped_exception_trials),
+            job_dir,
+            preview,
+        )
+        if not complete_trial_dirs:
+            raise ATIFValidationError(
+                f"No complete trials with trajectory.json found in {job_dir} "
+                f"({len(skipped_exception_trials)} Harbor exception trial(s) skipped)"
+            )
+        any_changed = True
 
     if not any_changed:
         return store.ingest_job_dir(
@@ -842,7 +912,7 @@ def _ingest_job_dir_compat(
             meta_src = job_dir / meta_name
             if meta_src.is_file():
                 shutil.copy2(meta_src, staged_job_dir / meta_name)
-        for trial_dir in trial_dirs:
+        for trial_dir in complete_trial_dirs:
             _stage_trial_dir_for_compat(
                 trial_dir,
                 staged_job_dir / trial_dir.name,
@@ -1647,6 +1717,7 @@ class KeelCIPlugin:
             "hard_boundary_triggered": self._hard_boundary_triggered,
             "evaluated_tasks": self.evaluated_tasks,
             "total_tasks": self._total_tasks,
+            "completed": self._ended,
         }
         merged_meta["gate_runs"] = gate_runs
         store.connection.execute(
@@ -2203,6 +2274,7 @@ class KeelCIPlugin:
 
             expected_k = self._expected_replicates.get(task_id, 1)
             if len(rep_list) < expected_k:
+                self._persist_candidate_gate_metadata(store)
                 return cand_fp
 
             task_fp = _aggregate_task_fingerprints(task_id, rep_list)
@@ -2211,6 +2283,7 @@ class KeelCIPlugin:
             heapq.heappush(self._heap, (rank, task_id, task_fp))
 
             await self._drain_heap(store)
+            self._persist_candidate_gate_metadata(store)
             return cand_fp
 
     async def _drain_heap(self, store: DuckDBTrajectoryStore) -> None:

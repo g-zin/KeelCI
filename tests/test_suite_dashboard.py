@@ -2629,3 +2629,271 @@ def test_signed_usd_zero_rounding_and_boundaries() -> None:
     assert "$0.0000" in html_out
     assert "-$0.0000" not in html_out
     assert "+$0.0000" not in html_out
+
+
+def test_interrupted_live_run_never_reports_as_passed(tmp_path: Path) -> None:
+    """Mid-run crashed/rebooted DuckDB runs (without early stop) report Interrupted, not Passed."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from rich.console import Console
+
+    from keelci.cli.main import _build_dashboard_terminal_table, _reconstruct_report_from_duckdb
+    from keelci.cli.suite_dashboard import derive_plain_cause, derive_run_state
+    from keelci.core.atif import DuckDBTrajectoryStore
+    from keelci.harbor.plugin import KeelCIPlugin
+    from keelci.stats.fingerprint import TrialFingerprint
+
+    # 1. Real end-to-end KeelCIPlugin crash: on_job_start + 2 process_trial calls, NO on_job_end.
+    task_ids = [f"task-{i:02d}" for i in range(6)]
+    baseline_fps = {
+        tid: TrialFingerprint(
+            trial_id=f"base-{tid}",
+            run_id="base-run",
+            task_id=tid,
+            reward=1.0,
+            cost_usd=0.02,
+        )
+        for tid in task_ids
+    }
+    cand_dir = tmp_path / "cand_live_crash"
+    for tid in task_ids[:2]:
+        tdir = cand_dir / f"{tid}__cand"
+        (tdir / "agent").mkdir(parents=True, exist_ok=True)
+        (tdir / "result.json").write_text(
+            json.dumps(
+                {
+                    "id": f"cand-{tid}",
+                    "task_name": tid,
+                    "status": "completed",
+                    "passed": True,
+                    "agent_result": {
+                        "n_input_tokens": 100,
+                        "n_output_tokens": 20,
+                        "cost_usd": 0.02,
+                    },
+                    "verifier_result": {"rewards": {"reward": 1.0}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (tdir / "agent" / "trajectory.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "ATIF-v1.8",
+                    "session_id": f"sess-{tid}",
+                    "agent": {"name": "qwen-coder", "version": "1.0"},
+                    "steps": [{"step_id": 1, "source": "agent", "message": "done"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    class _FakeController:
+        async def cancel_job(self, job_id: str, reason: str) -> None:
+            _ = (job_id, reason)
+
+        async def get_job_status(self, job_id: str) -> str:
+            _ = job_id
+            return "running"
+
+    db_live = tmp_path / "live_crash.duckdb"
+    fake_job = SimpleNamespace(
+        job_id="job-live-crash",
+        job_dir=cand_dir,
+        task_ids=task_ids,
+    )
+
+    async def _simulate_mid_run_crash() -> None:
+        with DuckDBTrajectoryStore(db_live) as store:
+            plugin = KeelCIPlugin(
+                baseline_fingerprints=baseline_fps,
+                store=store,
+                controller=_FakeController(),
+                task_order=task_ids,
+                candidate_run_id="cand-live",
+                gate_run_id="gate-live-crash",
+            )
+            await plugin.on_job_start(fake_job)
+            await plugin.process_trial(task_ids[0], cand_dir / f"{task_ids[0]}__cand")
+            await plugin.process_trial(task_ids[1], cand_dir / f"{task_ids[1]}__cand")
+            # Intentionally do NOT call plugin.on_job_end(...) to simulate power/GPU reboot.
+
+    asyncio.run(_simulate_mid_run_crash())
+
+    with DuckDBTrajectoryStore(db_live) as store:
+        cand_run = store.get_run("cand-live")
+        assert cand_run is not None and cand_run.metadata_json is not None
+        assert cand_run.metadata_json["gate_runs"]["gate-live-crash"]["completed"] is False
+        payload_live = _reconstruct_report_from_duckdb(
+            store,
+            target_id="gate-live-crash",
+            baseline_run_id_opt=None,
+            anchor_run_id_opt=None,
+            lock_diff=None,
+        )
+    assert payload_live.exit_code == int(ExitCode.INCONCLUSIVE)
+    assert derive_run_state(payload_live) == "error"
+    assert derive_plain_cause(payload_live) == (
+        "Interrupted",
+        "Interrupted — 2/6 tasks finished",
+    )
+
+    # 2. Legacy pre-fix crashed DB with cand_run.metadata_json = NULL (recorded_gate_meta is None)
+    #    and 5 baseline fingerprints vs. 2 candidate traces -> INCONCLUSIVE (never Passed).
+    db_null_meta = tmp_path / "crashed_null_meta.duckdb"
+    with DuckDBTrajectoryStore(db_null_meta) as store:
+        store.connection.execute(
+            "INSERT INTO runs (run_id, lock_sha256, anchor_tag, job_dir, metadata_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ["base-run", "", None, str(tmp_path / "base"), None],
+        )
+        store.connection.execute(
+            "INSERT INTO runs (run_id, lock_sha256, anchor_tag, job_dir, metadata_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ["cand-run", "", None, str(tmp_path / "cand"), None],
+        )
+        for idx in range(5):
+            tid = f"task-{idx:02d}"
+            store.connection.execute(
+                "INSERT INTO trials (trial_id, run_id, task_id, replicate_idx, session_id, "
+                "trajectory_id, passed, reward, cost_usd, total_tokens, status, "
+                "exception_type, raw_result_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    f"b-{tid}",
+                    "base-run",
+                    tid,
+                    0,
+                    f"sb-{tid}",
+                    f"tb-{tid}",
+                    True,
+                    1.0,
+                    0.02,
+                    100,
+                    "completed",
+                    None,
+                    "{}",
+                ],
+            )
+            store.save_fingerprint(
+                TrialFingerprint(
+                    trial_id=f"b-{tid}",
+                    run_id="base-run",
+                    task_id=tid,
+                    reward=1.0,
+                    cost_usd=0.02,
+                ).to_db_record()
+            )
+        for idx in range(2):
+            tid = f"task-{idx:02d}"
+            store.save_eprocess_trace(
+                {
+                    "gate_run_id": "pr1-null-meta",
+                    "pair_idx": idx,
+                    "task_id": tid,
+                    "e_pass_main": 1.2,
+                    "e_cost_main": 0.9,
+                    "e_crr_main": 1.0,
+                    "e_comp_main": 1.095,
+                    "e_pass_anchor": 1.0,
+                    "e_cost_anchor": 1.0,
+                    "e_crr_anchor": 1.0,
+                    "e_comp_anchor": 1.0,
+                    "e_dual": 1.095,
+                    "max_e_dual": 1.095,
+                    "p_value_bound": 1.0 / 1.095,
+                    "stopped_early": False,
+                }
+            )
+        payload_null = _reconstruct_report_from_duckdb(
+            store,
+            target_id="pr1-null-meta",
+            baseline_run_id_opt=None,
+            anchor_run_id_opt=None,
+            lock_diff=None,
+        )
+    assert payload_null.exit_code == int(ExitCode.INCONCLUSIVE)
+    assert derive_run_state(payload_null) == "error"
+    assert derive_plain_cause(payload_null) == (
+        "Interrupted",
+        "Interrupted — 2/5 tasks finished",
+    )
+
+    entry = SuiteDashboardEntry(
+        name="pr1_downgrade_8b",
+        label="pr1_downgrade_8b",
+        payload=payload_null,
+        delta_reward=-0.5,
+        delta_cost_usd=-0.0138,
+    )
+    tbl = _build_dashboard_terminal_table([entry], title="Interrupted Check")
+    console = Console(record=True, width=120, force_terminal=False, color_system=None)
+    console.print(tbl)
+    rendered = console.export_text()
+    assert "Interrupted" in rendered
+    assert "Passed" not in rendered
+
+    html_out = render_suite_html_dashboard([entry], title="Interrupted Check")
+    assert "Stopped unexpectedly at 2/5 tasks" in html_out
+
+    # 3. Cleanly finished run (completed=True, even with fewer evaluated than planned) -> OK.
+    db_done = tmp_path / "completed_partial.duckdb"
+    with DuckDBTrajectoryStore(db_done) as store:
+        store.connection.execute(
+            "INSERT INTO runs (run_id, lock_sha256, anchor_tag, job_dir, metadata_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ["base-run", "", None, str(tmp_path / "base"), json.dumps({})],
+        )
+        cand_meta = {
+            "gate_run_id": "pr1-done",
+            "gate_run_ids": ["pr1-done"],
+            "gate_runs": {
+                "pr1-done": {
+                    "baseline_run_id": "base-run",
+                    "anchor_run_id": None,
+                    "dual_anchor_mode": "vovk-wang",
+                    "threshold": 20.0,
+                    "stop_task_id": None,
+                    "stop_pair_idx": None,
+                    "hard_boundary_triggered": False,
+                    "evaluated_tasks": 2,
+                    "total_tasks": 87,
+                    "completed": True,
+                }
+            },
+        }
+        store.connection.execute(
+            "INSERT INTO runs (run_id, lock_sha256, anchor_tag, job_dir, metadata_json) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ["cand-run", "", None, str(tmp_path / "cand"), json.dumps(cand_meta)],
+        )
+        for idx, tid in enumerate(("task-00", "task-01")):
+            store.save_eprocess_trace(
+                {
+                    "gate_run_id": "pr1-done",
+                    "pair_idx": idx,
+                    "task_id": tid,
+                    "e_pass_main": 1.0,
+                    "e_cost_main": 1.0,
+                    "e_crr_main": 1.0,
+                    "e_comp_main": 1.0,
+                    "e_pass_anchor": 1.0,
+                    "e_cost_anchor": 1.0,
+                    "e_crr_anchor": 1.0,
+                    "e_comp_anchor": 1.0,
+                    "e_dual": 1.0,
+                    "max_e_dual": 1.0,
+                    "p_value_bound": 1.0,
+                    "stopped_early": False,
+                }
+            )
+        payload_done = _reconstruct_report_from_duckdb(
+            store,
+            target_id="pr1-done",
+            baseline_run_id_opt=None,
+            anchor_run_id_opt=None,
+            lock_diff=None,
+        )
+    assert payload_done.exit_code == int(ExitCode.OK)
+    assert derive_run_state(payload_done) == "passed"
+    assert derive_plain_cause(payload_done)[0] == "Passed"

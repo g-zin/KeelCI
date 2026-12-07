@@ -528,6 +528,11 @@ def derive_plain_cause(
             return ("Safety Rule", f"Blocked — Safety rule violated ({rule})")
         return ("Safety Rule", "Blocked — Safety rule violated")
     if state == "error":
+        if payload.exit_code == int(ExitCode.INCONCLUSIVE):
+            return (
+                "Interrupted",
+                f"Interrupted — {payload.evaluated_tasks}/{payload.total_tasks} tasks finished",
+            )
         return ("Run Error", "Run Error — Infrastructure or configuration issue")
 
     _, _, base_cost, cand_cost = _extract_before_after_values(payload)
@@ -822,9 +827,16 @@ def _render_plain_english_cards(
             + (f" (~${est_usd:.2f} GPU saved)" if est_usd > 0 else "")
         )
     elif state == "error":
-        safe_badge = ("warn", "Run Error")
-        safe_headline = "Infrastructure or configuration error"
-        safe_sub = "Inspect Checks & Findings tab for diagnostics."
+        if payload.exit_code == int(ExitCode.INCONCLUSIVE):
+            safe_badge = ("warn", "Interrupted")
+            safe_headline = (
+                f"Stopped unexpectedly at {payload.evaluated_tasks}/{payload.total_tasks} tasks"
+            )
+            safe_sub = "Machine or process ended before completion — re-run this PR."
+        else:
+            safe_badge = ("warn", "Run Error")
+            safe_headline = "Infrastructure or configuration error"
+            safe_sub = "Inspect Checks & Findings tab for diagnostics."
     else:
         safe_badge = ("ok", "Safe to Merge")
         safe_headline = f"Passed all {payload.evaluated_tasks}/{payload.total_tasks} tasks"
@@ -835,7 +847,11 @@ def _render_plain_english_cards(
         if payload.total_tasks > 0
         else 100.0
     )
-    saved_pct = max(0.0, min(100.0, 100.0 - eval_pct))
+    saved_pct = (
+        max(0.0, min(100.0, 100.0 - eval_pct))
+        if state in ("blocked", "hard_boundary")
+        else 0.0
+    )
 
     return (
         '<section class="exec-grid" aria-label="Plain-English PR Verdict">\n'

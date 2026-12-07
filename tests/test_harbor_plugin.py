@@ -3359,3 +3359,140 @@ def test_plugin_skips_post_cancel_stragglers_and_unblocks_heap_on_missing_trajec
     assert plugin_b.eprocess.total_pairs == 2
     assert [tr.task_id for tr in plugin_b.eprocess.traces] == ["task-01", "task-02"]
     assert any("to keep pi-order ONS draining" in w for w in plugin_b.warnings)
+
+
+def test_ingest_job_dir_compat_skips_harbor_exception_trials_without_trajectory(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Harbor 0.26.0 exception trials lacking trajectory.json are validated and skipped safely."""
+    import logging
+
+    from keelci.harbor.plugin import _ingest_job_dir_compat
+
+    # 1. Mixed job dir: 2 complete trials + 2 Harbor exception trials missing trajectory.json.
+    job_dir = tmp_path / "baseline_qwen4"
+    _write_trial_dir(
+        job_dir,
+        "task-00__ok",
+        trial_id="base-task-00",
+        task_id="task-00",
+        reward=1.0,
+    )
+    _write_trial_dir(
+        job_dir,
+        "task-01__ok",
+        trial_id="base-task-01",
+        task_id="task-01",
+        reward=0.0,
+    )
+
+    api_err_dir = job_dir / "qemu-alpine-ssh__EV2kesy"
+    api_err_dir.mkdir(parents=True, exist_ok=True)
+    api_err_payload = {
+        "id": "base-qemu-alpine-ssh",
+        "task_name": "qemu-alpine-ssh",
+        "schema_version": "1.0",
+        "verifier_result": None,
+        "agent_result": None,
+        "exception_info": {
+            "exception_type": "UnknownApiError",
+            "exception_message": "HTTP 500 from upstream Ollama server",
+            "occurred_at": "2026-12-07T02:11:00Z",
+        },
+    }
+    (api_err_dir / "result.json").write_text(json.dumps(api_err_payload), encoding="utf-8")
+
+    exit_err_dir = job_dir / "broken-build__abc123"
+    exit_err_dir.mkdir(parents=True, exist_ok=True)
+    exit_err_payload = {
+        "id": "base-broken-build",
+        "task_name": "broken-build",
+        "verifier_result": None,
+        "agent_result": None,
+        "exception_info": {
+            "exception_type": "NonZeroAgentExitCodeError",
+            "exception_message": "Agent exited with code 1",
+        },
+    }
+    (exit_err_dir / "result.json").write_text(json.dumps(exit_err_payload), encoding="utf-8")
+
+    with (
+        caplog.at_level(logging.WARNING),
+        DuckDBTrajectoryStore(tmp_path / "mixed.duckdb") as store,
+    ):
+        ingested = _ingest_job_dir_compat(
+            store,
+            job_dir,
+            run_id="baseline-tbench",
+            lock_sha256="",
+            gpu_hourly_rate_usd=1.39,
+        )
+        assert ingested == 2
+        assert sorted(store.list_task_ids("baseline-tbench")) == ["task-00", "task-01"]
+    assert any(
+        "skipping 2 Harbor exception trial(s) without trajectory.json" in rec.message
+        for rec in caplog.records
+    )
+    # Source Harbor directory remains completely untouched on disk.
+    assert not (api_err_dir / "agent" / "trajectory.json").exists()
+
+    # 2. Non-exception trial missing trajectory.json MUST still fail loudly.
+    missing_non_exc_dir = tmp_path / "job_missing_non_exc"
+    _write_trial_dir(
+        missing_non_exc_dir,
+        "task-00__ok",
+        trial_id="ok-0",
+        task_id="task-00",
+        reward=1.0,
+    )
+    bad_tdir = missing_non_exc_dir / "task-01__missing"
+    bad_tdir.mkdir(parents=True, exist_ok=True)
+    (bad_tdir / "result.json").write_text(
+        json.dumps({"id": "bad-1", "task_name": "task-01", "exception_info": None}),
+        encoding="utf-8",
+    )
+    with (
+        DuckDBTrajectoryStore(tmp_path / "non_exc.duckdb") as store,
+        pytest.raises(ATIFValidationError, match=r"Missing ATIF trajectory\.json"),
+    ):
+        _ingest_job_dir_compat(store, missing_non_exc_dir, run_id="r-non-exc", lock_sha256="")
+
+    # 3. Corrupt exception result.json (negative cost_usd) missing trajectory.json fails loudly.
+    corrupt_exc_dir = tmp_path / "job_corrupt_exc"
+    _write_trial_dir(
+        corrupt_exc_dir,
+        "task-00__ok",
+        trial_id="ok-corrupt",
+        task_id="task-00",
+        reward=1.0,
+    )
+    corrupt_tdir = corrupt_exc_dir / "task-01__corrupt"
+    corrupt_tdir.mkdir(parents=True, exist_ok=True)
+    (corrupt_tdir / "result.json").write_text(
+        json.dumps(
+            {
+                "id": "corrupt-1",
+                "task_name": "task-01",
+                "agent_result": {"cost_usd": -5.0},
+                "exception_info": {"exception_type": "UnknownApiError"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    with (
+        DuckDBTrajectoryStore(tmp_path / "corrupt_exc.duckdb") as store,
+        pytest.raises(ATIFValidationError, match=r"Invalid Harbor exception result\.json"),
+    ):
+        _ingest_job_dir_compat(store, corrupt_exc_dir, run_id="r-corrupt", lock_sha256="")
+
+    # 4. Job dir with ONLY exception trials lacking trajectory.json fails loudly.
+    all_exc_dir = tmp_path / "job_all_exc"
+    only_exc = all_exc_dir / "task-00__exc"
+    only_exc.mkdir(parents=True, exist_ok=True)
+    (only_exc / "result.json").write_text(json.dumps(api_err_payload), encoding="utf-8")
+    with (
+        DuckDBTrajectoryStore(tmp_path / "all_exc.duckdb") as store,
+        pytest.raises(ATIFValidationError, match=r"No complete trials with trajectory\.json"),
+    ):
+        _ingest_job_dir_compat(store, all_exc_dir, run_id="r-all-exc", lock_sha256="")
